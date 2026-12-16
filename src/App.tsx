@@ -1,0 +1,797 @@
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ROLES,
+  type AppData,
+  type GrowthFrequency,
+  type HealthDocument,
+  type Member,
+  type Role,
+  type VaultEnvelope,
+} from './types';
+import {
+  changeVaultPassword,
+  createVault,
+  generateRecoveryCode,
+  makeBackup,
+  parseBackup,
+  unlockVault,
+  updateVaultPayload,
+} from './lib/crypto';
+import { loadVaultEnvelope, saveVaultEnvelope } from './lib/storage';
+import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
+import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
+
+type View = 'dashboard' | 'members' | 'documents' | 'reminders' | 'ai' | 'settings';
+type SessionMode = 'loading' | 'create' | 'recovery' | 'unlock' | 'app' | 'sample';
+
+const AUTO_LOCK_MS = 5 * 60 * 1000;
+
+function downloadText(filename: string, text: string, type = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function initials(name: string): string {
+  return name.trim().split(/\s+/).slice(-2).map((part) => part[0]?.toUpperCase()).join('') || '?';
+}
+
+function Avatar({ member, large = false }: { member: Member; large?: boolean }) {
+  return member.avatarDataUrl ? (
+    <img className={`avatar ${large ? 'avatar-large' : ''}`} src={member.avatarDataUrl} alt="" />
+  ) : (
+    <span className={`avatar avatar-letter ${large ? 'avatar-large' : ''}`}>{initials(member.name)}</span>
+  );
+}
+
+function DateBar() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [wide, setWide] = useState(true);
+  useEffect(() => {
+    if (!ref.current) return;
+    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 430));
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, []);
+  const now = new Date();
+  const weekday = new Intl.DateTimeFormat('vi-VN', { weekday: 'long' }).format(now);
+  const capitalized = weekday.charAt(0).toUpperCase() + weekday.slice(1);
+  const full = `${capitalized}, ${now.getDate()} tháng ${now.getMonth() + 1} năm ${now.getFullYear()}`;
+  const short = `${capitalized}, ${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
+  return <div ref={ref} className="date-bar">{wide ? full : short}</div>;
+}
+
+export default function App() {
+  const [mode, setMode] = useState<SessionMode>('loading');
+  const [view, setView] = useState<View>('dashboard');
+  const [envelope, setEnvelope] = useState<VaultEnvelope | null>(null);
+  const [data, setData] = useState<AppData | null>(null);
+  const [dataKey, setDataKey] = useState<CryptoKey | null>(null);
+  const [pendingRecovery, setPendingRecovery] = useState('');
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [selectedMemberId, setSelectedMemberId] = useState('');
+  const lockTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    loadVaultEnvelope()
+      .then((saved) => {
+        setEnvelope(saved);
+        setMode(saved ? 'unlock' : 'create');
+      })
+      .catch(() => {
+        setError('Không đọc được kho dữ liệu trên thiết bị này.');
+        setMode('create');
+      });
+  }, []);
+
+  const lock = useCallback(() => {
+    if (mode === 'sample') {
+      setData(null);
+      setMode(envelope ? 'unlock' : 'create');
+      return;
+    }
+    setData(null);
+    setDataKey(null);
+    setPendingRecovery('');
+    setMode(envelope ? 'unlock' : 'create');
+    setView('dashboard');
+  }, [envelope, mode]);
+
+  useEffect(() => {
+    if (mode !== 'app') return;
+    const reset = () => {
+      window.clearTimeout(lockTimer.current);
+      lockTimer.current = window.setTimeout(lock, AUTO_LOCK_MS);
+    };
+    const events = ['pointerdown', 'keydown', 'touchstart'] as const;
+    events.forEach((event) => window.addEventListener(event, reset, { passive: true }));
+    reset();
+    return () => {
+      window.clearTimeout(lockTimer.current);
+      events.forEach((event) => window.removeEventListener(event, reset));
+    };
+  }, [lock, mode]);
+
+  const persistData = useCallback(async (next: AppData) => {
+    setData(next);
+    if (mode !== 'app' || !envelope || !dataKey) return;
+    const updated = await updateVaultPayload(envelope, dataKey, next);
+    await saveVaultEnvelope(updated);
+    setEnvelope(updated);
+  }, [dataKey, envelope, mode]);
+
+  async function handleCreate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError('');
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get('password') ?? '');
+    const confirm = String(form.get('confirm') ?? '');
+    const role = String(form.get('role') ?? 'Cha') as Role;
+    if (password.length < 8) return setError('Mật khẩu chính cần ít nhất 8 ký tự.');
+    if (password !== confirm) return setError('Hai lần nhập mật khẩu chưa khớp.');
+    setBusy(true);
+    try {
+      const recoveryCode = generateRecoveryCode();
+      const initial = createInitialData(role);
+      const created = await createVault(initial, password, recoveryCode);
+      await saveVaultEnvelope(created.envelope);
+      setEnvelope(created.envelope);
+      setData(initial);
+      setDataKey(created.dataKey);
+      setPendingRecovery(recoveryCode);
+      setRecoveryConfirmed(false);
+      setMode('recovery');
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Không tạo được kho mã hóa.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUnlock(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!envelope) return;
+    setError('');
+    const form = new FormData(event.currentTarget);
+    const method = String(form.get('method')) === 'recovery' ? 'recovery' : 'password';
+    const secret = String(form.get('secret') ?? '');
+    setBusy(true);
+    try {
+      const unlocked = await unlockVault(envelope, secret, method);
+      setData(unlocked.data);
+      setDataKey(unlocked.dataKey);
+      setMode('app');
+    } catch {
+      setError(method === 'password'
+        ? 'Mật khẩu chưa đúng. Dữ liệu vẫn đang khóa.'
+        : 'Mã khôi phục chưa đúng. Dữ liệu vẫn đang khóa.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function enterSample() {
+    setData(createSampleData());
+    setDataKey(null);
+    setError('');
+    setNotice('');
+    setView('dashboard');
+    setMode('sample');
+  }
+
+  async function handleRestore(file: File, secret: string, method: 'password' | 'recovery') {
+    const restoredEnvelope = parseBackup(await file.text());
+    const unlocked = await unlockVault(restoredEnvelope, secret, method);
+    await saveVaultEnvelope(restoredEnvelope);
+    setEnvelope(restoredEnvelope);
+    setData(unlocked.data);
+    setDataKey(unlocked.dataKey);
+    setMode('app');
+    setNotice('Đã khôi phục kho dữ liệu từ file sao lưu mã hóa.');
+  }
+
+  if (mode === 'loading') return <main className="auth-shell"><section className="auth-card">Đang mở Sổ Sức Khỏe Tự Quản…</section></main>;
+
+  if (mode === 'create' || mode === 'unlock' || mode === 'recovery') {
+    return (
+      <main className="auth-shell">
+        <section className="auth-card">
+          <div className="brand-mark">♥</div>
+          <p className="eyebrow">Sổ Sức Khỏe Tự Quản</p>
+          {mode === 'create' && (
+            <>
+              <h1>Tạo kho hồ sơ mã hóa</h1>
+              <p>Dữ liệu được mã hóa ngay trên thiết bị bằng mật khẩu chính của bạn. Không có máy chủ trung tâm giữ bệnh án.</p>
+              <p className="warning">Quên cả mật khẩu lẫn mã khôi phục thì không ai mở lại được dữ liệu.</p>
+              <form onSubmit={handleCreate} className="form-stack">
+                <label>Mật khẩu chính<input name="password" type="password" autoComplete="new-password" required minLength={8} /></label>
+                <label>Nhập lại mật khẩu chính<input name="confirm" type="password" autoComplete="new-password" required minLength={8} /></label>
+                <label>Bạn là ai trong gia đình?
+                  <select name="role" defaultValue="Cha">{ROLES.map((role) => <option key={role}>{role}</option>)}</select>
+                </label>
+                {error && <p className="error" role="alert">{error}</p>}
+                <button className="primary" disabled={busy}>{busy ? 'Đang tạo kho…' : 'Tạo kho mã hóa'}</button>
+              </form>
+            </>
+          )}
+          {mode === 'unlock' && (
+            <>
+              <h1>Mở kho hồ sơ</h1>
+              <p>Nhập mật khẩu chính hoặc mã khôi phục để mở dữ liệu trên thiết bị này.</p>
+              <form onSubmit={handleUnlock} className="form-stack">
+                <label>Cách mở khóa
+                  <select name="method" defaultValue="password">
+                    <option value="password">Mật khẩu chính</option>
+                    <option value="recovery">Mã khôi phục</option>
+                  </select>
+                </label>
+                <label>Mật khẩu hoặc mã khôi phục<input name="secret" type="password" autoComplete="current-password" required /></label>
+                {error && <p className="error" role="alert">{error}</p>}
+                <button className="primary" disabled={busy}>{busy ? 'Đang mở…' : 'Mở kho'}</button>
+              </form>
+            </>
+          )}
+          {mode === 'recovery' && (
+            <>
+              <h1>Cất mã khôi phục</h1>
+              <p>Mã này chỉ hiện một lần ở bước tạo kho. Hãy in ra giấy hoặc lưu trong trình quản lý mật khẩu, tách khỏi thiết bị.</p>
+              <output className="recovery-code">{pendingRecovery}</output>
+              <div className="button-row">
+                <button onClick={() => navigator.clipboard.writeText(pendingRecovery)}>Sao chép mã</button>
+                <button onClick={() => downloadText('ma-khoi-phuc-so-suc-khoe-tu-quan.txt', `Sổ Sức Khỏe Tự Quản\nMã khôi phục: ${pendingRecovery}\nGiữ mã này ở nơi an toàn. Ai có mã đều có thể mở kho dữ liệu.`)}>Tải file .txt</button>
+              </div>
+              <label className="check-row">
+                <input type="checkbox" checked={recoveryConfirmed} onChange={(event) => setRecoveryConfirmed(event.target.checked)} />
+                Tôi đã cất mã khôi phục ở nơi an toàn
+              </label>
+              <button className="primary full" disabled={!recoveryConfirmed} onClick={() => { setPendingRecovery(''); setMode('app'); }}>
+                Vào ứng dụng
+              </button>
+            </>
+          )}
+          {mode !== 'recovery' && (
+            <>
+              <div className="divider"><span>hoặc</span></div>
+              <button className="sample-button" onClick={enterSample}>Vào xem dữ liệu mẫu — không cần mật khẩu</button>
+              <RestoreBox onRestore={handleRestore} />
+            </>
+          )}
+        </section>
+      </main>
+    );
+  }
+
+  if (!data) return null;
+  const isSample = mode === 'sample';
+  const upcoming = collectReminders(data).filter((item) => {
+    const days = daysUntil(item.date);
+    return days !== null && days >= 0 && days <= 7;
+  });
+  const selectedMember = data.members.find((member) => member.id === selectedMemberId) ?? data.members[0];
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div>
+          <strong>Sổ Sức Khỏe Tự Quản</strong>
+          <span>{isSample ? 'Chế độ dữ liệu mẫu' : 'Dữ liệu mã hóa trên thiết bị'}</span>
+        </div>
+        <button onClick={lock}>{isSample ? 'Thoát chế độ mẫu' : 'Khóa ngay'}</button>
+      </header>
+      {isSample && <div className="sample-banner">ĐANG XEM DỮ LIỆU MẪU — thay đổi chỉ nằm trong phiên này, không ghi vào kho thật. Không nhập hồ sơ thật tại đây.</div>}
+      {notice && <div className="notice">{notice}<button aria-label="Đóng thông báo" onClick={() => setNotice('')}>×</button></div>}
+      <main className="content">
+        {view === 'dashboard' && (
+          <Dashboard
+            data={data}
+            upcomingCount={upcoming.length}
+            onOpenMembers={() => setView('members')}
+            onOpenDocuments={() => setView('documents')}
+          />
+        )}
+        {view === 'members' && (
+          <MembersView
+            data={data}
+            selected={selectedMember}
+            onSelect={setSelectedMemberId}
+            onChange={persistData}
+          />
+        )}
+        {view === 'documents' && <DocumentsView data={data} onChange={persistData} />}
+        {view === 'reminders' && <RemindersView data={data} onOpenMembers={() => setView('members')} />}
+        {view === 'ai' && <AiView data={data} />}
+        {view === 'settings' && (
+          <SettingsView
+            data={data}
+            isSample={isSample}
+            envelope={envelope}
+            dataKey={dataKey}
+            onChange={persistData}
+            onEnvelopeChange={setEnvelope}
+            onRestore={handleRestore}
+            onNotice={setNotice}
+          />
+        )}
+      </main>
+      <nav className="bottom-nav" aria-label="Điều hướng chính">
+        {([
+          ['dashboard', '⌂', 'Tổng quan'],
+          ['members', '◎', 'Thành viên'],
+          ['documents', '▤', 'Hồ sơ'],
+          ['reminders', '◷', 'Nhắc lịch'],
+          ['ai', '✦', 'AI'],
+          ['settings', '⚙', 'Cài đặt'],
+        ] as [View, string, string][]).map(([key, icon, label]) => (
+          <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>
+            <span>{icon}</span>{label}
+          </button>
+        ))}
+      </nav>
+    </div>
+  );
+}
+
+function RestoreBox({ onRestore }: { onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void> }) {
+  const [message, setMessage] = useState('');
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const file = form.get('backup');
+    if (!(file instanceof File) || !file.size) return setMessage('Hãy chọn file sao lưu mã hóa.');
+    try {
+      await onRestore(file, String(form.get('secret') ?? ''), String(form.get('method')) === 'recovery' ? 'recovery' : 'password');
+    } catch {
+      setMessage('Không khôi phục được. File, mật khẩu hoặc mã khôi phục chưa đúng.');
+    }
+  }
+  return (
+    <details className="restore-box">
+      <summary>Khôi phục từ file sao lưu mã hóa</summary>
+      <form onSubmit={submit} className="form-stack">
+        <label>File sao lưu<input name="backup" type="file" accept="application/json,.json" /></label>
+        <label>Cách mở file
+          <select name="method"><option value="password">Mật khẩu chính</option><option value="recovery">Mã khôi phục</option></select>
+        </label>
+        <label>Mật khẩu hoặc mã khôi phục<input name="secret" type="password" required /></label>
+        {message && <p className="error">{message}</p>}
+        <button>Khôi phục kho</button>
+      </form>
+    </details>
+  );
+}
+
+function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments }: {
+  data: AppData;
+  upcomingCount: number;
+  onOpenMembers: () => void;
+  onOpenDocuments: () => void;
+}) {
+  const needsReview = data.documents.filter((doc) => doc.needsReview).length;
+  return (
+    <section className="page">
+      <DateBar />
+      {data.settings.showFamilyPhoto && (
+        <div className="family-photo">
+          {data.settings.familyPhotoDataUrl
+            ? <img src={data.settings.familyPhotoDataUrl} alt="Ảnh gia đình" />
+            : <div className="family-placeholder"><span>♥</span><strong>Ảnh gia đình</strong><small>Thêm ảnh trong Cài đặt</small></div>}
+        </div>
+      )}
+      <div className="summary-card">
+        <div className="upcoming-pill">🔔 {upcomingCount ? `Có ${upcomingCount} lịch sắp đến` : 'Không có lịch sắp đến'}</div>
+        <div className="stats">
+          <div><strong>{data.documents.length}</strong><span>Hồ sơ</span></div>
+          <div><strong>{data.members.length}</strong><span>Thành viên</span></div>
+          <div><strong>{needsReview}</strong><span>Cần xem lại</span></div>
+        </div>
+      </div>
+      <div className="section-heading"><h2>Thành viên</h2><button onClick={onOpenMembers}>Quản lý</button></div>
+      <div className="member-strip">
+        {data.members.map((member) => (
+          <article key={member.id} className="member-mini">
+            <Avatar member={member} large />
+            <strong>{member.name}</strong><span>{member.role}</span>
+          </article>
+        ))}
+      </div>
+      <div className="section-heading"><h2>Hồ sơ gần đây</h2><button onClick={onOpenDocuments}>Xem tất cả</button></div>
+      {data.documents.length === 0
+        ? <p className="empty">Chưa có chứng từ nào. Thêm hồ sơ đầu tiên trong mục Hồ sơ.</p>
+        : [...data.documents].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3).map((doc) => (
+          <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} />
+        ))}
+    </section>
+  );
+}
+
+function DocumentCard({ doc, member, onDelete }: { doc: HealthDocument; member?: Member; onDelete?: () => void }) {
+  return (
+    <article className="card document-card">
+      <div>
+        <strong>{doc.type}</strong>
+        <span>{member?.name ?? 'Chưa phân loại'} · {formatDate(doc.date)}</span>
+        {doc.facility && <span>{doc.facility}</span>}
+        {doc.diagnosis && <p>{doc.diagnosis}</p>}
+        {doc.medication && <p><b>Thuốc:</b> {doc.medication}</p>}
+        {doc.followUpDate && <p><b>Tái khám:</b> {formatDate(doc.followUpDate)}</p>}
+        {doc.needsReview && <span className="review-badge">Cần xem lại</span>}
+        {doc.attachmentDataUrl && <a href={doc.attachmentDataUrl} download={doc.attachmentName}>Tải chứng từ đính kèm</a>}
+      </div>
+      {onDelete && <button className="danger ghost" onClick={onDelete}>Xóa</button>}
+    </article>
+  );
+}
+
+function MembersView({ data, selected, onSelect, onChange }: {
+  data: AppData;
+  selected?: Member;
+  onSelect: (id: string) => void;
+  onChange: (data: AppData) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState<Member | null>(null);
+  const [adding, setAdding] = useState(false);
+
+  async function saveMember(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const avatarFile = form.get('avatar');
+    const current = editing;
+    const avatarDataUrl = avatarFile instanceof File && avatarFile.size
+      ? await fileToDataUrl(avatarFile)
+      : current?.avatarDataUrl;
+    const member: Member = {
+      id: current?.id ?? makeId(),
+      name: String(form.get('name') ?? '').trim(),
+      role: String(form.get('role')) as Role,
+      dateOfBirth: String(form.get('dateOfBirth') ?? ''),
+      avatarDataUrl,
+      isOwner: current?.isOwner,
+      growth: current?.growth ?? emptyGrowth(),
+    };
+    const members = current
+      ? data.members.map((item) => item.id === member.id ? member : item)
+      : [...data.members, member];
+    await onChange({ ...data, members });
+    onSelect(member.id);
+    setEditing(null);
+    setAdding(false);
+  }
+
+  async function deleteMember(member: Member) {
+    if (member.isOwner || !window.confirm(`Xóa thành viên ${member.name}? Hồ sơ liên quan cũng sẽ bị xóa.`)) return;
+    await onChange({
+      ...data,
+      members: data.members.filter((item) => item.id !== member.id),
+      documents: data.documents.filter((doc) => doc.memberId !== member.id),
+    });
+  }
+
+  const formMember = editing;
+  return (
+    <section className="page">
+      <div className="page-title"><div><p className="eyebrow">Gia đình</p><h1>Thành viên</h1></div><button className="primary" onClick={() => { setAdding(true); setEditing(null); }}>Thêm thành viên</button></div>
+      <div className="member-list">
+        {data.members.map((member) => (
+          <button key={member.id} className={`member-row ${selected?.id === member.id ? 'selected' : ''}`} onClick={() => onSelect(member.id)}>
+            <Avatar member={member} /><span><strong>{member.name}</strong><small>{member.role}{member.dateOfBirth ? ` · ${formatDate(member.dateOfBirth)}` : ''}</small></span>
+          </button>
+        ))}
+      </div>
+      {(adding || editing) && (
+        <form className="card form-stack" onSubmit={saveMember}>
+          <h2>{editing ? 'Sửa thành viên' : 'Thêm thành viên'}</h2>
+          <label>Họ tên<input name="name" required defaultValue={formMember?.name ?? ''} /></label>
+          <label>Quan hệ / vai trò<select name="role" defaultValue={formMember?.role ?? 'Con gái'}>{ROLES.map((role) => <option key={role}>{role}</option>)}</select></label>
+          <label>Ngày tháng năm sinh<input name="dateOfBirth" type="date" defaultValue={formMember?.dateOfBirth ?? ''} /></label>
+          <label>Ảnh đại diện<input name="avatar" type="file" accept="image/*" /></label>
+          <div className="button-row"><button className="primary">Lưu thành viên</button><button type="button" onClick={() => { setAdding(false); setEditing(null); }}>Hủy</button></div>
+        </form>
+      )}
+      {selected && (
+        <article className="card member-detail">
+          <div className="member-detail-head">
+            <Avatar member={selected} large />
+            <div><h2>{selected.name}</h2><p>{selected.role}{selected.isOwner ? ' · Chủ tài khoản' : ''}</p><p>{selected.dateOfBirth ? `Sinh ngày ${formatDate(selected.dateOfBirth)}` : 'Chưa nhập ngày sinh'}</p></div>
+          </div>
+          <div className="button-row">
+            <button onClick={() => { setEditing(selected); setAdding(false); }}>Sửa thông tin</button>
+            {!selected.isOwner && <button className="danger" onClick={() => deleteMember(selected)}>Xóa thành viên</button>}
+          </div>
+          {growthEligible(selected) && <GrowthPanel data={data} member={selected} onChange={onChange} />}
+        </article>
+      )}
+    </section>
+  );
+}
+
+function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member; onChange: (data: AppData) => Promise<void> }) {
+  const nextDate = nextGrowthDate(member);
+  async function updateMember(next: Member) {
+    await onChange({ ...data, members: data.members.map((item) => item.id === next.id ? next : item) });
+  }
+  async function addMeasurement(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const measurement = {
+      id: makeId(),
+      date: String(form.get('date')),
+      weightKg: Number(form.get('weightKg')),
+      heightCm: Number(form.get('heightCm')),
+    };
+    await updateMember({ ...member, growth: { ...member.growth, measurements: [...member.growth.measurements, measurement] } });
+    event.currentTarget.reset();
+  }
+  const measurements = [...member.growth.measurements].sort((a, b) => b.date.localeCompare(a.date));
+  return (
+    <section className="growth-panel">
+      <div className="switch-row">
+        <div><h3>Cân nặng · Chiều cao</h3><p>{member.growth.enabled && nextDate ? `Lần cân đo kế tiếp: ${formatDate(nextDate)}` : 'Đang tắt theo dõi định kỳ'}</p></div>
+        <label className="switch"><input type="checkbox" checked={member.growth.enabled} onChange={(event) => updateMember({ ...member, growth: { ...member.growth, enabled: event.target.checked } })} /><span /></label>
+      </div>
+      {member.growth.enabled && (
+        <>
+          <div className="frequency-row" aria-label="Tần suất cân đo">
+            {([1, 2, 3, 6] as GrowthFrequency[]).map((frequency) => (
+              <button key={frequency} className={member.growth.frequencyMonths === frequency ? 'active' : ''} onClick={() => updateMember({ ...member, growth: { ...member.growth, frequencyMonths: frequency } })}>
+                {frequency} tháng/lần
+              </button>
+            ))}
+          </div>
+          <form className="measurement-form" onSubmit={addMeasurement}>
+            <label>Ngày đo<input name="date" type="date" required defaultValue={todayIso()} /></label>
+            <label>Cân nặng (kg)<input name="weightKg" type="number" min="0.1" step="0.1" required /></label>
+            <label>Chiều cao (cm)<input name="heightCm" type="number" min="1" step="0.1" required /></label>
+            <button className="primary">Lưu số đo</button>
+          </form>
+          {measurements.length > 0 && (
+            <div className="history-list">
+              {measurements.map((item, index) => {
+                const previous = measurements[index + 1];
+                return <div key={item.id}><strong>{formatDate(item.date)}</strong><span>{item.weightKg} kg · {item.heightCm} cm{previous ? ` · thay đổi ${(item.weightKg - previous.weightKg).toFixed(1)} kg, ${(item.heightCm - previous.heightCm).toFixed(1)} cm` : ''}</span></div>;
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: AppData) => Promise<void> }) {
+  const [showForm, setShowForm] = useState(false);
+  async function addDocument(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const attachment = form.get('attachment');
+    let attachmentDataUrl: string | undefined;
+    let attachmentName: string | undefined;
+    if (attachment instanceof File && attachment.size) {
+      if (attachment.size > 8 * 1024 * 1024) return window.alert('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.');
+      attachmentDataUrl = await fileToDataUrl(attachment);
+      attachmentName = attachment.name;
+    }
+    const doc: HealthDocument = {
+      id: makeId(),
+      memberId: String(form.get('memberId')),
+      type: String(form.get('type')).trim(),
+      date: String(form.get('date')),
+      facility: String(form.get('facility') ?? '').trim(),
+      diagnosis: String(form.get('diagnosis') ?? '').trim(),
+      medication: String(form.get('medication') ?? '').trim(),
+      followUpDate: String(form.get('followUpDate') ?? ''),
+      needsReview: form.get('needsReview') === 'on',
+      attachmentName,
+      attachmentDataUrl,
+      createdAt: new Date().toISOString(),
+    };
+    await onChange({ ...data, documents: [doc, ...data.documents] });
+    setShowForm(false);
+  }
+  return (
+    <section className="page">
+      <div className="page-title"><div><p className="eyebrow">Thư viện</p><h1>Hồ sơ & chứng từ</h1></div><button className="primary" onClick={() => setShowForm((value) => !value)}>Thêm chứng từ</button></div>
+      <p className="info-box">Bản đầu chưa nối OCR tự đọc và tự điền chứng từ. Bạn nhập thông tin, kiểm tra lại rồi lưu; mục OCR sẽ được nối ở mốc sau.</p>
+      {showForm && (
+        <form className="card form-stack" onSubmit={addDocument}>
+          <label>Thành viên<select name="memberId" required>{data.members.map((member) => <option key={member.id} value={member.id}>{member.name} — {member.role}</option>)}</select></label>
+          <div className="two-columns">
+            <label>Loại chứng từ<input name="type" required placeholder="Khám bệnh, xét nghiệm, toa thuốc…" /></label>
+            <label>Ngày khám<input name="date" type="date" required defaultValue={todayIso()} /></label>
+          </div>
+          <label>Cơ sở khám<input name="facility" /></label>
+          <label>Chẩn đoán<textarea name="diagnosis" rows={3} /></label>
+          <label>Thuốc<textarea name="medication" rows={3} /></label>
+          <label>Ngày tái khám<input name="followUpDate" type="date" /></label>
+          <label>Ảnh/file chứng từ<input name="attachment" type="file" accept="image/*,.pdf" /></label>
+          <label className="check-row"><input name="needsReview" type="checkbox" /> Đánh dấu cần xem lại</label>
+          <button className="primary">Lưu chứng từ</button>
+        </form>
+      )}
+      {data.documents.length === 0 ? <p className="empty">Chưa có chứng từ nào.</p> : [...data.documents]
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .map((doc) => <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onDelete={() => onChange({ ...data, documents: data.documents.filter((item) => item.id !== doc.id) })} />)}
+    </section>
+  );
+}
+
+interface ReminderItem { id: string; date: string; title: string; detail: string; kind: 'follow-up' | 'growth' }
+
+function collectReminders(data: AppData): ReminderItem[] {
+  const followUps = data.settings.remindFollowUps ? data.documents
+    .filter((doc) => doc.followUpDate)
+    .map((doc) => ({
+      id: `doc-${doc.id}`,
+      date: doc.followUpDate,
+      title: `Tái khám — ${data.members.find((member) => member.id === doc.memberId)?.name ?? 'Thành viên'}`,
+      detail: `${doc.type}${doc.facility ? ` · ${doc.facility}` : ''}`,
+      kind: 'follow-up' as const,
+    })) : [];
+  const growth = data.settings.remindGrowth ? data.members.flatMap((member) => {
+    const date = nextGrowthDate(member);
+    return date ? [{ id: `growth-${member.id}`, date, title: `Cân đo — ${member.name}`, detail: 'Cập nhật cân nặng và chiều cao', kind: 'growth' as const }] : [];
+  }) : [];
+  return [...followUps, ...growth].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function RemindersView({ data, onOpenMembers }: { data: AppData; onOpenMembers: () => void }) {
+  const reminders = collectReminders(data);
+  return (
+    <section className="page">
+      <p className="eyebrow">Lịch gia đình</p><h1>Nhắc lịch</h1>
+      {reminders.length === 0 ? <p className="empty">Chưa có lịch tái khám hoặc cân đo.</p> : reminders.map((item) => {
+        const days = daysUntil(item.date);
+        return (
+          <article className="card reminder-card" key={item.id}>
+            <div><strong>{item.title}</strong><span>{item.detail}</span><span>{formatDate(item.date)}{days !== null && days < 0 ? ' · Đã đến lịch' : days === 0 ? ' · Hôm nay' : ''}</span></div>
+            {item.kind === 'growth' && <button onClick={onOpenMembers}>Cập nhật số đo</button>}
+          </article>
+        );
+      })}
+    </section>
+  );
+}
+
+function AiView({ data }: { data: AppData }) {
+  const [memberId, setMemberId] = useState(data.members[0]?.id ?? '');
+  const [hideIdentity, setHideIdentity] = useState(true);
+  const [consent, setConsent] = useState(false);
+  const member = data.members.find((item) => item.id === memberId);
+  const docs = data.documents.filter((doc) => doc.memberId === memberId);
+  const preview = member ? [
+    `Thành viên: ${hideIdentity ? member.role : member.name}`,
+    `Số chứng từ trong phạm vi: ${docs.length}`,
+    ...docs.slice(0, 5).map((doc) => `- ${formatDate(doc.date)} · ${doc.type} · ${doc.diagnosis || 'Chưa ghi chẩn đoán'}`),
+  ].join('\n') : '';
+  return (
+    <section className="page">
+      <p className="eyebrow">Tham vấn trong ứng dụng</p><h1>AI tham vấn</h1>
+      <p className="info-box">AI chưa được nối ở bản đầu. Màn hình này chỉ chuẩn bị phạm vi và bản xem trước; ứng dụng không gửi dữ liệu đi đâu.</p>
+      <div className="card form-stack">
+        <label>Chọn thành viên<select value={memberId} onChange={(event) => setMemberId(event.target.value)}>{data.members.map((item) => <option key={item.id} value={item.id}>{item.name} — {item.role}</option>)}</select></label>
+        <label className="check-row"><input type="checkbox" checked={hideIdentity} onChange={(event) => setHideIdentity(event.target.checked)} /> Che tên khi tham vấn</label>
+        <label>Dữ liệu dự kiến dùng<textarea readOnly rows={7} value={preview} /></label>
+        <label className="check-row"><input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} /> Tôi đã xem phạm vi dữ liệu và đồng ý khi tính năng AI được nối</label>
+        <button className="primary" disabled>AI chưa được nối</button>
+        <small>AI không thay thế bác sĩ. Khi nối AI cloud, ứng dụng phải hỏi đồng ý riêng cho từng lần gửi.</small>
+      </div>
+    </section>
+  );
+}
+
+function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice }: {
+  data: AppData;
+  isSample: boolean;
+  envelope: VaultEnvelope | null;
+  dataKey: CryptoKey | null;
+  onChange: (data: AppData) => Promise<void>;
+  onEnvelopeChange: (envelope: VaultEnvelope) => void;
+  onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>;
+  onNotice: (notice: string) => void;
+}) {
+  const [message, setMessage] = useState('');
+  async function updateSettings(patch: Partial<AppData['settings']>) {
+    await onChange({ ...data, settings: { ...data.settings, ...patch } });
+  }
+  async function changeFamilyPhoto(file: File) {
+    if (file.size > 8 * 1024 * 1024) return setMessage('Ảnh gia đình lớn hơn 8 MB. Hãy chọn ảnh nhỏ hơn.');
+    await updateSettings({ familyPhotoDataUrl: await fileToDataUrl(file), showFamilyPhoto: true });
+  }
+  function exportBackup() {
+    if (!envelope || isSample) return;
+    downloadText(
+      `so-suc-khoe-tu-quan-sao-luu-${todayIso()}.json`,
+      JSON.stringify(makeBackup(envelope), null, 2),
+      'application/json;charset=utf-8',
+    );
+    onNotice('Đã xuất file sao lưu mã hóa. Hãy cất file cùng mật khẩu/mã khôi phục ở nơi an toàn.');
+  }
+  async function submitPassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!envelope || !dataKey || isSample) return;
+    const form = new FormData(event.currentTarget);
+    const password = String(form.get('newPassword') ?? '');
+    const confirm = String(form.get('confirmPassword') ?? '');
+    if (password.length < 8) return setMessage('Mật khẩu mới cần ít nhất 8 ký tự.');
+    if (password !== confirm) return setMessage('Hai lần nhập mật khẩu mới chưa khớp.');
+    const updated = await changeVaultPassword(envelope, dataKey, password);
+    await saveVaultEnvelope(updated);
+    onEnvelopeChange(updated);
+    event.currentTarget.reset();
+    setMessage('Đã đổi mật khẩu chính. Mã khôi phục cũ vẫn dùng được.');
+  }
+  return (
+    <section className="page">
+      <p className="eyebrow">Tùy chọn</p><h1>Cài đặt</h1>
+      {message && <p className="info-box">{message}</p>}
+      <SettingsGroup title="Hiển thị">
+        <div className="switch-row">
+          <div><strong>Ảnh gia đình ở đầu trang</strong><span>{data.settings.showFamilyPhoto ? 'Đang bật' : 'Đang tắt'}</span></div>
+          <label className="switch"><input type="checkbox" checked={data.settings.showFamilyPhoto} onChange={(event) => updateSettings({ showFamilyPhoto: event.target.checked })} /><span /></label>
+        </div>
+        {data.settings.showFamilyPhoto && (
+          <div className="family-setting">
+            {data.settings.familyPhotoDataUrl
+              ? <img src={data.settings.familyPhotoDataUrl} alt="Ảnh gia đình đang dùng" />
+              : <div className="family-placeholder small"><span>♥</span><strong>Chưa có ảnh gia đình</strong></div>}
+            <label className="file-button">Đổi ảnh gia đình<input type="file" accept="image/*" onChange={(event) => event.target.files?.[0] && changeFamilyPhoto(event.target.files[0])} /></label>
+          </div>
+        )}
+      </SettingsGroup>
+      <SettingsGroup title="Bảo mật & khóa">
+        <p>Kho tự khóa sau 5 phút không thao tác. Dữ liệu được mã hóa AES-GCM 256; mật khẩu được xử lý bằng PBKDF2-SHA256.</p>
+        {isSample ? <p className="warning">Chế độ mẫu không đổi mật khẩu và không ghi dữ liệu thật.</p> : (
+          <form className="form-stack" onSubmit={submitPassword}>
+            <label>Mật khẩu chính mới<input name="newPassword" type="password" autoComplete="new-password" required minLength={8} /></label>
+            <label>Nhập lại mật khẩu mới<input name="confirmPassword" type="password" autoComplete="new-password" required minLength={8} /></label>
+            <button>Đổi mật khẩu</button>
+          </form>
+        )}
+      </SettingsGroup>
+      <SettingsGroup title="Sao lưu & dữ liệu">
+        <div className="storage-options">
+          <label><input type="radio" name="storage" checked={data.settings.storageProvider === 'local'} onChange={() => updateSettings({ storageProvider: 'local' })} /> Trên thiết bị này <small>Đang dùng IndexedDB mã hóa</small></label>
+          <label className="disabled-option"><input type="radio" disabled /> Google Drive <small>Chưa nối đồng bộ</small></label>
+          <label className="disabled-option"><input type="radio" disabled /> OneDrive <small>Chưa nối đồng bộ</small></label>
+        </div>
+        <p>Bạn vẫn có thể xuất file sao lưu mã hóa rồi tự cất lên Google Drive, OneDrive hoặc USB.</p>
+        <button className="primary" disabled={isSample || !envelope} onClick={exportBackup}>Xuất sao lưu mã hóa</button>
+        {!isSample && <RestoreBox onRestore={onRestore} />}
+      </SettingsGroup>
+      <SettingsGroup title="Thông báo">
+        <ToggleRow label="Nhắc tái khám" checked={data.settings.remindFollowUps} onChange={(checked) => updateSettings({ remindFollowUps: checked })} />
+        <ToggleRow label="Nhắc cân đo" checked={data.settings.remindGrowth} onChange={(checked) => updateSettings({ remindGrowth: checked })} />
+        <p>Nhắc lịch hiện trong ứng dụng. Thông báo đẩy khi đóng ứng dụng sẽ phụ thuộc bản PWA/APK/setup.exe ở mốc sau.</p>
+      </SettingsGroup>
+      <SettingsGroup title="Thông tin">
+        <p><strong>Sổ Sức Khỏe Tự Quản 0.1.0</strong></p>
+        <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
+        <p>Google Drive/OneDrive, OCR và AI thật chưa nối ở bản đầu.</p>
+      </SettingsGroup>
+    </section>
+  );
+}
+
+function SettingsGroup({ title, children }: { title: string; children: React.ReactNode }) {
+  return <section className="card settings-group"><h2>{title}</h2>{children}</section>;
+}
+
+function ToggleRow({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <div className="switch-row"><strong>{label}</strong><label className="switch"><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><span /></label></div>
+  );
+}

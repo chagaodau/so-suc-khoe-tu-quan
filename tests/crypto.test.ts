@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import {
+  changeVaultPassword,
+  createVault,
+  generateRecoveryCode,
+  makeBackup,
+  parseBackup,
+  unlockVault,
+  updateVaultPayload,
+} from '../src/lib/crypto';
+import { createInitialData } from '../src/lib/sample';
+
+describe('vault encryption', () => {
+  it('creates, unlocks, rejects a wrong password, and unlocks by recovery code', async () => {
+    const data = createInitialData('Cha');
+    const recovery = generateRecoveryCode();
+    const { envelope, dataKey } = await createVault(data, 'mat-khau-dung-123', recovery);
+
+    expect(envelope.payload.ciphertext).not.toContain(data.members[0].name);
+    await expect(unlockVault(envelope, 'sai-mat-khau', 'password')).rejects.toThrow();
+    await expect(unlockVault(envelope, 'mat-khau-dung-123', 'password')).resolves.toMatchObject({
+      data: { members: [{ role: 'Cha', isOwner: true }] },
+    });
+    await expect(unlockVault(envelope, recovery.toLowerCase(), 'recovery')).resolves.toMatchObject({
+      data: { version: 1 },
+    });
+
+    const changedData = { ...data, documents: [] };
+    const updated = await updateVaultPayload(envelope, dataKey, changedData);
+    const passwordChanged = await changeVaultPassword(updated, dataKey, 'mat-khau-moi-456');
+    await expect(unlockVault(passwordChanged, 'mat-khau-dung-123', 'password')).rejects.toThrow();
+    await expect(unlockVault(passwordChanged, 'mat-khau-moi-456', 'password')).resolves.toBeTruthy();
+    await expect(unlockVault(passwordChanged, recovery, 'recovery')).resolves.toBeTruthy();
+  });
+
+  it('round-trips an encrypted backup file', async () => {
+    const recovery = generateRecoveryCode();
+    const { envelope } = await createVault(createInitialData('Mẹ'), 'mat-khau-sao-luu', recovery);
+    const parsed = parseBackup(JSON.stringify(makeBackup(envelope)));
+    await expect(unlockVault(parsed, 'mat-khau-sao-luu', 'password')).resolves.toMatchObject({
+      data: { members: [{ role: 'Mẹ' }] },
+    });
+    expect(() => parseBackup('{"format":"khac"}')).toThrow();
+  });
+});
