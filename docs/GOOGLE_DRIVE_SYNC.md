@@ -1,6 +1,6 @@
 # Thiết kế đồng bộ Google Drive
 
-Trạng thái: bản thiết kế đề xuất ngày 29/12/2026, chờ chủ dự án duyệt trước khi triển khai.
+Trạng thái: chủ dự án đã chốt phương án thư mục Drive nhìn thấy được ngày 29/12/2026.
 
 ## Mục tiêu
 
