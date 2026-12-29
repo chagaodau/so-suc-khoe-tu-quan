@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   changeVaultPassword,
+  decryptAttachment,
+  encryptAttachment,
   createVault,
   generateRecoveryCode,
   makeBackup,
@@ -12,6 +14,16 @@ import {
 import { createInitialData } from '../src/lib/sample';
 
 describe('vault encryption', () => {
+  it('encrypts attachments independently with distinct IVs and verifies their checksum', async () => {
+    const { dataKey } = await createVault(createInitialData('Cha'), 'mat-khau-dung-123', generateRecoveryCode());
+    const input = new TextEncoder().encode('attachment bytes');
+    const first = await encryptAttachment(dataKey, input);
+    const second = await encryptAttachment(dataKey, input);
+    expect(first.iv).not.toBe(second.iv);
+    expect(first.ciphertext).not.toEqual(input);
+    await expect(decryptAttachment(dataKey, first.iv, first.ciphertext, first.checksum)).resolves.toEqual(input);
+    await expect(decryptAttachment(dataKey, first.iv, first.ciphertext, '0'.repeat(64))).rejects.toThrow();
+  });
   it('creates, unlocks, rejects a wrong password, and unlocks by recovery code', async () => {
     const data = createInitialData('Cha');
     const recovery = generateRecoveryCode();

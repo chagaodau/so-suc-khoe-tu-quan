@@ -111,17 +111,21 @@ Mỗi snapshot ghi phiên bản cha. Khi tải lên, ứng dụng kiểm tra `va
 5. Cung cấp Client ID công khai để đưa vào ứng dụng. Không gửi client secret qua chat và không đưa secret vào mã nguồn.
 6. Trước khi mở cho công chúng: hoàn thiện trang giới thiệu, chính sách riêng tư, điều khoản và quy trình xác minh thương hiệu/quyền theo yêu cầu hiện hành của Google.
 
-## Phạm vi bản v1
+## Trạng thái triển khai
 
-Bản v1 đồng bộ snapshot `VaultEnvelope` đã mã hóa vào thư mục Drive nhìn thấy được. Chứng từ đính kèm hiện vẫn nằm trong payload mã hóa của kho; ứng dụng chưa tải blob đính kèm riêng hoặc tối ưu tải lại từng tệp. `vault.json` chỉ là con trỏ kỹ thuật và snapshot dùng mã file ngẫu nhiên. Token OAuth chỉ nằm trong bộ nhớ phiên và bị xóa khi khóa ứng dụng/ngắt kết nối. Mở khóa vẫn cần mật khẩu chính hoặc mã khôi phục.
+Snapshot `VaultEnvelope` mã hóa vẫn là con trỏ dữ liệu chính. Khi đồng bộ, các chứng từ legacy inline được mã hóa riêng bằng AES-GCM và khóa dữ liệu kho, tải lên trong `attachments/<uuid>.bin`, rồi tải xuống và so sánh byte-đối-byte. Chỉ sau xác minh, tham chiếu mã hóa được ghi vào AppData và inline data URL được bỏ khỏi payload. Tên gốc, MIME, kích thước và SHA-256 nằm trong AppData đã mã hóa; Drive chỉ thấy tên UUID. Máy khác tải blob theo Drive file ID, giải mã trong bộ nhớ, lưu blob mã hóa vào IndexedDB và tạo object URL tạm để xem/tải.
+
+Ứng dụng tiếp tục giữ chứng từ cũ trên thiết bị trong payload mã hóa khi offline. Khi có token và sync chạy, chuyển đổi/upload sẽ diễn ra trước khi snapshot được cập nhật. Lỗi upload/xác minh không xóa inline data cũ. Blob bị xóa khỏi danh sách tài liệu không bị xóa trên Drive; chúng được giữ làm orphan để tránh xóa nhầm dữ liệu còn được snapshot/thiết bị khác tham chiếu.
+
+File backup hiện tại giữ nguyên định dạng cũ và tương thích restore cũ. Nếu vault đã chuyển attachment thành tham chiếu riêng, backup chỉ chứa tham chiếu mã hóa chứ không nhúng blob; cần còn Drive để tải lại chứng từ sau restore. Giao diện Settings nêu rõ giới hạn này. Token OAuth chỉ nằm trong bộ nhớ phiên và bị xóa khi khóa ứng dụng/ngắt kết nối. Mở khóa vẫn cần mật khẩu chính hoặc mã khôi phục.
 
 Khi cả hai phía đã tồn tại ở lần nối đầu, ứng dụng yêu cầu chọn rõ bản Drive hoặc bản trên thiết bị. Nếu hai phía cùng sửa sau lần đồng bộ trước, ứng dụng giữ nguyên snapshot Drive và yêu cầu lựa chọn; “giữ bản trên thiết bị” tạo snapshot phiên bản mới thay vì sửa đè snapshot cũ. Google Identity Services, origin OAuth, API Drive và trạng thái consent screen vẫn cần được kiểm tra thủ công trên Google Cloud và trình duyệt thật.
 
-## Thứ tự triển khai đề xuất
+## Việc cần kiểm thử thủ công
 
-1. Tách chứng từ đính kèm khỏi payload chính thành blob mã hóa riêng, vẫn tương thích kho cũ.
-2. Thêm lớp lưu trữ Drive: đăng nhập, tìm/tạo thư mục, tải lên/tải xuống snapshot.
-3. Thêm trạng thái đồng bộ, hàng đợi khi mất mạng và kiểm tra phiên bản cha.
-4. Thêm màn hình xử lý xung đột hai máy.
-5. Kiểm thử đổi máy, mất mạng, token hết hạn, tải lên dở dang, sai mật khẩu và khôi phục snapshot cũ.
-6. Chỉ sau khi các vòng trên đạt mới khuyến nghị đưa hồ sơ thật vào bản đồng bộ.
+1. Nối Drive bằng tài khoản thử, đồng bộ một hồ sơ legacy có ảnh/PDF; xác nhận `attachments/` chứa UUID `.bin`, không phải tên nguồn.
+2. Ngắt mạng hoặc từ chối upload trong lúc migration; xác nhận file vẫn mở trên thiết bị và payload legacy chưa bị xóa.
+3. Mở kho trên thiết bị khác, đồng bộ, tải chứng từ, xác nhận nội dung khớp.
+4. Xóa document và xác nhận blob orphan vẫn còn trên Drive.
+5. Xuất/restore backup sau migration; xác nhận giao diện chỉ rõ cần Drive để tải blob tham chiếu.
+6. Kiểm tra OAuth token hết hạn, xung đột hai máy và khôi phục snapshot cũ trên trình duyệt thật.

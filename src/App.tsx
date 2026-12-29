@@ -21,6 +21,7 @@ import {
 import { loadSyncMetadata, loadVaultEnvelope, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
 import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
+import { getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
 import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
 import type { OcrFields } from './lib/ocr';
 import { DEFAULT_GEMINI_MODEL, mapGeminiFields, requestGemini, suggestGeminiMember } from './lib/gemini';
@@ -178,6 +179,13 @@ export default function App() {
     setSyncError(''); setSyncStatus('Đang đồng bộ…');
     try {
       const remote = await inspectDrive(); setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
+      if (dataKey && data) {
+        const migrated = await migrateAndUploadAttachments(data, dataKey, remote.folderId);
+        if (migrated !== data) {
+          const updated = await updateVaultPayload(local, dataKey, migrated);
+          await saveVaultEnvelope(updated); setEnvelope(updated); setData(migrated); local = updated;
+        }
+      }
       const localText = JSON.stringify(local); const localHash = await hashText(localText);
       if (!remote.snapshot) {
         const pointer = await uploadSnapshot(local, remote.folderId, undefined, undefined);
@@ -427,7 +435,7 @@ export default function App() {
             onChange={persistData}
           />
         )}
-        {view === 'documents' && <DocumentsView data={data} onChange={persistData} />}
+        {view === 'documents' && <DocumentsView data={data} onChange={persistData} dataKey={dataKey} />}
         {view === 'reminders' && <RemindersView data={data} onOpenMembers={() => setView('members')} />}
         {view === 'ai' && <AiView data={data} />}
         {view === 'settings' && (
@@ -553,7 +561,7 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments }: {
   );
 }
 
-function DocumentCard({ doc, member, onDelete }: { doc: HealthDocument; member?: Member; onDelete?: () => void }) {
+function DocumentCard({ doc, member, onDelete, onAttachment }: { doc: HealthDocument; member?: Member; onDelete?: () => void; onAttachment?: (open: boolean) => void }) {
   return (
     <article className="card document-card">
       <div>
@@ -564,7 +572,7 @@ function DocumentCard({ doc, member, onDelete }: { doc: HealthDocument; member?:
         {doc.medication && <p><b>Thuốc:</b> {doc.medication}</p>}
         {doc.followUpDate && <p><b>Tái khám:</b> {formatDate(doc.followUpDate)}</p>}
         {doc.needsReview && <span className="review-badge">Cần xem lại</span>}
-        {doc.attachmentDataUrl && <a href={doc.attachmentDataUrl} download={doc.attachmentName}>Tải chứng từ đính kèm</a>}
+        {(doc.attachmentDataUrl || doc.attachmentRef) && <><span>Chứng từ: {doc.attachmentRef?.state === 'synced' ? 'đã đồng bộ Drive' : doc.attachmentRef?.state === 'missing' ? 'thiếu tệp' : doc.attachmentRef ? 'đang chờ đồng bộ' : 'trên thiết bị'}</span><div className="button-row"><button type="button" onClick={() => onAttachment?.(true)}>Xem chứng từ</button><button type="button" onClick={() => onAttachment?.(false)}>Tải chứng từ</button></div></>}
       </div>
       {onDelete && <button className="danger ghost" onClick={onDelete}>Xóa</button>}
     </article>
@@ -706,7 +714,7 @@ function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member
   );
 }
 
-function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: AppData) => Promise<void> }) {
+function DocumentsView({ data, onChange, dataKey }: { data: AppData; onChange: (data: AppData) => Promise<void>; dataKey: CryptoKey | null }) {
   const [showForm, setShowForm] = useState(false);
   const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
   const [attachment, setAttachment] = useState<File | null>(null);
@@ -819,7 +827,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
       )}
       {data.documents.length === 0 ? <p className="empty">Chưa có chứng từ nào.</p> : [...data.documents]
         .sort((a, b) => b.date.localeCompare(a.date))
-        .map((doc) => <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onDelete={() => onChange({ ...data, documents: data.documents.filter((item) => item.id !== doc.id) })} />)}
+        .map((doc) => <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onDelete={() => onChange({ ...data, documents: data.documents.filter((item) => item.id !== doc.id) })} onAttachment={(open) => { void (async () => { try { const bytes = await getAttachmentBytes(doc, dataKey!); const blob = new Blob([bytes.slice().buffer], { type: doc.attachmentRef?.mimeType ?? 'application/octet-stream' }); const url = URL.createObjectURL(blob); if (open) window.open(url, '_blank', 'noopener'); else { const link = document.createElement('a'); link.href = url; link.download = doc.attachmentName ?? 'chung-tu'; link.click(); } window.setTimeout(() => URL.revokeObjectURL(url), 60_000); } catch (caught) { window.alert(caught instanceof Error ? caught.message : 'Không mở được chứng từ.'); } })(); }} />)}
     </section>
   );
 }
@@ -979,9 +987,9 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
           <label className={!hasToken ? 'disabled-option' : ''}><input type="radio" name="storage" disabled={!hasToken} checked={data.settings.storageProvider === 'google-drive'} onChange={() => updateSettings({ storageProvider: 'google-drive' })} /> Google Drive <small>{hasToken ? 'Đã kết nối trong phiên này' : 'Kết nối bên dưới để bật'}</small></label>
           <label className="disabled-option"><input type="radio" disabled /> OneDrive <small>Chưa nối đồng bộ</small></label>
         </div>
-        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>V1 tải snapshot mã hóa hiện tại, gồm cả chứng từ đính kèm đã mã hóa trong payload.</small></div>
+        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong><small>{pendingAttachments(data).length} chứng từ đang ở thiết bị/chờ tải lên</small>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>Snapshot chứa tham chiếu mã hóa; chứng từ được tải lên thành tệp mã hóa riêng trong attachments/.</small></div>
         {conflict && driveRestore && <DriveRestoreBox onConnect={onConnect} envelope={driveRestore} error={syncError} status="Nhập thông tin mở khóa của bản Drive để lưu bản đó trên thiết bị." onRestore={onDriveRestore} />}
-        <p>Bạn cũng có thể xuất file sao lưu mã hóa để tự cất riêng.</p>
+        <p>File sao lưu chỉ chứa vault mã hóa. Sau khi chứng từ được chuyển thành blob riêng, hãy giữ Drive khả dụng để khôi phục và tải lại các chứng từ đó; bản sao lưu này không chứa blob riêng.</p>
         <button className="primary" disabled={isSample || !envelope} onClick={exportBackup}>Xuất sao lưu mã hóa</button>
         {!isSample && <RestoreBox onRestore={onRestore} />}
       </SettingsGroup>

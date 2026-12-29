@@ -128,6 +128,22 @@ export async function unlockPayloadWithKey(envelope: VaultEnvelope, dataKey: Cry
   return decryptPayload(dataKey, envelope.payload);
 }
 
+/** Encrypts an attachment independently so the Drive object never contains plaintext. */
+export async function encryptAttachment(dataKey: CryptoKey, bytes: Uint8Array): Promise<{ iv: string; ciphertext: Uint8Array; checksum: string }> {
+  const iv = randomBytes(12);
+  const ciphertext = new Uint8Array(await subtle().encrypt({ name: 'AES-GCM', iv: iv as BufferSource }, dataKey, bytes as BufferSource));
+  const digest = await subtle().digest('SHA-256', bytes as BufferSource);
+  return { iv: bytesToBase64(iv), ciphertext, checksum: [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('') };
+}
+
+export async function decryptAttachment(dataKey: CryptoKey, iv: string, ciphertext: Uint8Array, checksum: string): Promise<Uint8Array> {
+  const bytes = new Uint8Array(await subtle().decrypt({ name: 'AES-GCM', iv: base64ToBytes(iv) as BufferSource }, dataKey, ciphertext as BufferSource));
+  const digest = await subtle().digest('SHA-256', bytes as BufferSource);
+  const actual = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  if (actual !== checksum) throw new Error('Tệp đính kèm không khớp mã kiểm tra.');
+  return bytes;
+}
+
 export async function updateVaultPayload(
   envelope: VaultEnvelope,
   dataKey: CryptoKey,

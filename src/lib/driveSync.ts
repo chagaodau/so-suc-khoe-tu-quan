@@ -116,3 +116,19 @@ export async function uploadSnapshot(envelope: VaultEnvelope, folderId: string, 
   if (pointerId) await updateFile(pointerId, pointerText); else await createFile({ name: 'vault.json', mimeType: 'application/json', parents: [folderId] }, pointerText);
   return pointer;
 }
+
+export async function uploadAttachmentBlob(encrypted: Uint8Array, folderId: string): Promise<string> {
+  const dirs = await list(`'${folderId}' in parents and name='attachments' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+  const dir = dirs[0] ?? await createFile({ name: 'attachments', mimeType: 'application/vnd.google-apps.folder', parents: [folderId] });
+  const boundary = `blob_${crypto.randomUUID()}`;
+  const metadata = JSON.stringify({ name: `${crypto.randomUUID()}.bin`, mimeType: 'application/octet-stream', parents: [dir.id] });
+  const prefix = new TextEncoder().encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`);
+  const suffix = new TextEncoder().encode(`\r\n--${boundary}--`);
+  const body = new Uint8Array(prefix.length + encrypted.length + suffix.length); body.set(prefix); body.set(encrypted, prefix.length); body.set(suffix, prefix.length + encrypted.length);
+  const response = await fetch(`${UPLOAD}?uploadType=multipart&fields=id`, { method: 'POST', headers: { Authorization: `Bearer ${await authToken()}`, 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
+  if (!response.ok) throw new Error(`Không tải được chứng từ mã hóa lên Drive (${response.status}).`);
+  return (await response.json() as { id: string }).id;
+}
+export async function downloadAttachmentBlob(id: string): Promise<Uint8Array> {
+  return new Uint8Array(await (await api(`/files/${encodeURIComponent(id)}?alt=media`)).arrayBuffer());
+}

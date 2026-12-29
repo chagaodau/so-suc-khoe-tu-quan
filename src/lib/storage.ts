@@ -5,19 +5,30 @@ const DB_NAME = 'so-suc-khoe-tu-quan';
 const STORE_NAME = 'vault';
 const VAULT_KEY = 'primary';
 const SYNC_STORE = 'sync-metadata';
+const ATTACHMENT_STORE = 'attachments';
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 2);
+    const request = indexedDB.open(DB_NAME, 3);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORE_NAME)) {
         request.result.createObjectStore(STORE_NAME);
       }
       if (!request.result.objectStoreNames.contains(SYNC_STORE)) request.result.createObjectStore(SYNC_STORE);
+      if (!request.result.objectStoreNames.contains(ATTACHMENT_STORE)) request.result.createObjectStore(ATTACHMENT_STORE);
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+}
+
+export async function saveEncryptedAttachment(id: string, value: { iv: string; ciphertext: ArrayBuffer }): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => { const tx = db.transaction(ATTACHMENT_STORE, 'readwrite'); tx.objectStore(ATTACHMENT_STORE).put(value, id); tx.oncomplete = () => { db.close(); resolve(); }; tx.onerror = () => { db.close(); reject(tx.error); }; });
+}
+export async function loadEncryptedAttachment(id: string): Promise<{ iv: string; ciphertext: ArrayBuffer } | null> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => { const tx = db.transaction(ATTACHMENT_STORE, 'readonly'); const req = tx.objectStore(ATTACHMENT_STORE).get(id); req.onsuccess = () => resolve((req.result as { iv: string; ciphertext: ArrayBuffer } | undefined) ?? null); req.onerror = () => reject(req.error); tx.oncomplete = () => db.close(); });
 }
 
 export async function loadSyncMetadata(): Promise<SyncMetadata | null> {

@@ -46,6 +46,7 @@ export interface HealthDocument {
   followUpDate: string;
   needsReview: boolean;
   attachmentName?: string;
+  attachmentRef?: { id: string; driveFileId?: string; mimeType: string; size: number; checksum: string; state: 'pending' | 'synced' | 'missing' };
   attachmentDataUrl?: string;
   createdAt: string;
 }
