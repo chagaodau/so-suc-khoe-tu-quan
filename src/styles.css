@@ -94,6 +94,7 @@ h3 { margin: 0 0 .25rem; }
 .member-row span { display: grid; }
 .member-row small { color: #628096; }
 .member-detail-head { display: flex; gap: 1rem; align-items: center; }
+.ocr-text { max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: .8rem; border-radius: 12px; background: #f1f7fa; }
 .member-detail-head p { margin: .2rem 0; color: #628096; }
 .growth-panel { border-top: 1px solid #e2edf4; margin-top: 1rem; padding-top: 1rem; display: grid; gap: 1rem; }
 .switch-row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }

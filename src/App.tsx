@@ -22,6 +22,7 @@ import { loadSyncMetadata, loadVaultEnvelope, saveSyncMetadata, saveVaultEnvelop
 import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
+import type { OcrFields } from './lib/ocr';
 
 type View = 'dashboard' | 'members' | 'documents' | 'reminders' | 'ai' | 'settings';
 type SessionMode = 'loading' | 'welcome' | 'create' | 'recoveryCode' | 'restore' | 'unlock' | 'app' | 'sample';
@@ -706,27 +707,61 @@ function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member
 
 function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: AppData) => Promise<void> }) {
   const [showForm, setShowForm] = useState(false);
+  const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: todayIso(), facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
+  const [attachment, setAttachment] = useState<File | null>(null);
+  const [ocrText, setOcrText] = useState('');
+  const [ocrStatus, setOcrStatus] = useState('');
+  const [ocrError, setOcrError] = useState('');
+  const [ocrSuggestedMember, setOcrSuggestedMember] = useState('');
+  const [autoFilled, setAutoFilled] = useState<Set<string>>(new Set());
+  const [ocrConfidence, setOcrConfidence] = useState<OcrFields['confidence'] | null>(null);
+  function updateField(name: keyof typeof fields, value: string | boolean) {
+    setFields((current) => ({ ...current, [name]: value }));
+    setAutoFilled((current) => { const next = new Set(current); next.delete(name); return next; });
+  }
+  async function selectAttachment(file?: File) {
+    setAttachment(file ?? null); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null);
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) { setOcrError('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.'); return; }
+    setOcrStatus('Đang chuẩn bị OCR trên thiết bị…');
+    try {
+      const { readDocument, parseMedicalText } = await import('./lib/ocr');
+      const text = await readDocument(file, setOcrStatus);
+      setOcrText(text);
+      const parsed = parseMedicalText(text, data.members);
+      const next: Partial<typeof fields> = {};
+      const filled = new Set<string>();
+      for (const key of ['type', 'date', 'facility', 'diagnosis', 'medication', 'followUpDate'] as const) {
+        const value = parsed[key];
+        if (value) { next[key] = value; filled.add(key); }
+      }
+      setFields((current) => ({ ...current, ...next, needsReview: true }));
+      setAutoFilled(filled); setOcrSuggestedMember(parsed.memberId ?? ''); setOcrConfidence(parsed.confidence);
+      setOcrStatus(text.trim().length >= 20 ? 'Đã đọc xong. Hãy kiểm tra các trường được tự điền.' : 'Không tìm thấy đủ văn bản; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
+    } catch (caught) {
+      setOcrError(caught instanceof Error ? caught.message : 'OCR không thành công. Bạn vẫn có thể nhập thủ công và lưu tệp.');
+      setOcrStatus('OCR gặp lỗi; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
+    }
+  }
   async function addDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const attachment = form.get('attachment');
     let attachmentDataUrl: string | undefined;
     let attachmentName: string | undefined;
-    if (attachment instanceof File && attachment.size) {
+    if (attachment?.size) {
       if (attachment.size > 8 * 1024 * 1024) return window.alert('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.');
       attachmentDataUrl = await fileToDataUrl(attachment);
       attachmentName = attachment.name;
     }
     const doc: HealthDocument = {
       id: makeId(),
-      memberId: String(form.get('memberId')),
-      type: String(form.get('type')).trim(),
-      date: String(form.get('date')),
-      facility: String(form.get('facility') ?? '').trim(),
-      diagnosis: String(form.get('diagnosis') ?? '').trim(),
-      medication: String(form.get('medication') ?? '').trim(),
-      followUpDate: String(form.get('followUpDate') ?? ''),
-      needsReview: form.get('needsReview') === 'on',
+      memberId: fields.memberId,
+      type: fields.type.trim(),
+      date: fields.date,
+      facility: fields.facility.trim(),
+      diagnosis: fields.diagnosis.trim(),
+      medication: fields.medication.trim(),
+      followUpDate: fields.followUpDate,
+      needsReview: fields.needsReview,
       attachmentName,
       attachmentDataUrl,
       createdAt: new Date().toISOString(),
@@ -737,20 +772,23 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
   return (
     <section className="page">
       <div className="page-title"><div><p className="eyebrow">Thư viện</p><h1>Hồ sơ & chứng từ</h1></div><button className="primary" onClick={() => setShowForm((value) => !value)}>Thêm chứng từ</button></div>
-      <p className="info-box">Bản đầu chưa nối OCR tự đọc và tự điền chứng từ. Bạn nhập thông tin, kiểm tra lại rồi lưu; mục OCR sẽ được nối ở mốc sau.</p>
       {showForm && (
         <form className="card form-stack" onSubmit={addDocument}>
-          <label>Thành viên<select name="memberId" required>{data.members.map((member) => <option key={member.id} value={member.id}>{member.name} — {member.role}</option>)}</select></label>
+          <label>Thành viên<select value={fields.memberId} onChange={(e) => updateField('memberId', e.target.value)} required>{data.members.map((member) => <option key={member.id} value={member.id}>{member.name} — {member.role}</option>)}</select></label>
+          {ocrSuggestedMember && <div className="info-box"><strong>Gợi ý thành viên:</strong> {data.members.find((m) => m.id === ocrSuggestedMember)?.name}. Chỉ áp dụng khi bạn xác nhận. <button type="button" onClick={() => updateField('memberId', ocrSuggestedMember)}>Dùng gợi ý này</button></div>}
           <div className="two-columns">
-            <label>Loại chứng từ<input name="type" required placeholder="Khám bệnh, xét nghiệm, toa thuốc…" /></label>
-            <label>Ngày khám<input name="date" type="date" required defaultValue={todayIso()} /></label>
+            <label>Loại chứng từ{autoFilled.has('type') && <small> · Tự điền</small>}<input value={fields.type} onChange={(e) => updateField('type', e.target.value)} required placeholder="Khám bệnh, xét nghiệm, toa thuốc…" /></label>
+            <label>Ngày khám{autoFilled.has('date') && <small> · Tự điền</small>}<input value={fields.date} onChange={(e) => updateField('date', e.target.value)} type="date" required /></label>
           </div>
-          <label>Cơ sở khám<input name="facility" /></label>
-          <label>Chẩn đoán<textarea name="diagnosis" rows={3} /></label>
-          <label>Thuốc<textarea name="medication" rows={3} /></label>
-          <label>Ngày tái khám<input name="followUpDate" type="date" /></label>
-          <label>Ảnh/file chứng từ<input name="attachment" type="file" accept="image/*,.pdf" /></label>
-          <label className="check-row"><input name="needsReview" type="checkbox" /> Đánh dấu cần xem lại</label>
+          <label>Cơ sở khám{autoFilled.has('facility') && <small> · Tự điền</small>}<input value={fields.facility} onChange={(e) => updateField('facility', e.target.value)} /></label>
+          <label>Chẩn đoán{autoFilled.has('diagnosis') && <small> · Tự điền</small>}<textarea value={fields.diagnosis} onChange={(e) => updateField('diagnosis', e.target.value)} rows={3} /></label>
+          <label>Thuốc{autoFilled.has('medication') && <small> · Tự điền</small>}<textarea value={fields.medication} onChange={(e) => updateField('medication', e.target.value)} rows={3} /></label>
+          <label>Ngày tái khám{autoFilled.has('followUpDate') && <small> · Tự điền</small>}<input value={fields.followUpDate} onChange={(e) => updateField('followUpDate', e.target.value)} type="date" /></label>
+          <label>Ảnh/file chứng từ<input type="file" accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf" onChange={(e) => void selectAttachment(e.target.files?.[0])} /></label>
+          {attachment && <small>Đính kèm: {attachment.name} · {Math.ceil(attachment.size / 1024)} KB</small>}
+          <div className="info-box">OCR chạy trên thiết bị của bạn. Ảnh/PDF/văn bản không được tải lên máy chủ. Lần đầu dùng, ứng dụng tải engine và dữ liệu nhận dạng tiếng Việt (vie) cùng tiếng Anh (eng, hỗ trợ tên thuốc/thuật ngữ); dữ liệu được cache trong trình duyệt.{ocrStatus && <p role="status">{ocrStatus}</p>}{ocrError && <p className="error" role="alert">{ocrError}</p>}{ocrConfidence && <p>{ocrConfidence === 'low' ? 'Độ tin cậy thấp: vui lòng kiểm tra kỹ hoặc nhập lại.' : 'OCR có thể sai; hãy kiểm tra từng trường trước khi lưu.'}</p>}</div>
+          {ocrText && <details><summary>Văn bản OCR thô để đối chiếu</summary><pre className="ocr-text">{ocrText}</pre></details>}
+          <label className="check-row"><input checked={fields.needsReview} onChange={(e) => updateField('needsReview', e.target.checked)} type="checkbox" /> Đánh dấu cần xem lại</label>
           <button className="primary">Lưu chứng từ</button>
         </form>
       )}
