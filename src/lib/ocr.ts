@@ -60,6 +60,54 @@ function labeledDate(text: string, labels: string[]): string | undefined {
   return;
 }
 
+function dateForVisit(text: string): string | undefined {
+  const eligible = text.split(/\r?\n/).filter((line) => !/(ngay sinh|sinh ngay|date of birth|\bdob\b|bao hiem|het han|tai kham|hen kham)/i.test(normalizeMedicalText(line)));
+  const labeled = labeledDate(eligible.join('\n'), ['ngay kham', 'ngay kham benh', 'ngay tiep nhan', 'ngay xet nghiem', 'ngay lap', 'ngay dieu tri']);
+  if (labeled) return labeled;
+  const signatureIndex = eligible.findIndex((line) => /bac si|chu ky|signature/i.test(normalizeMedicalText(line)));
+  if (signatureIndex >= 0) {
+    const date = extractDate(eligible[signatureIndex]) ?? (signatureIndex > 0 ? (extractDate(eligible[signatureIndex - 1]) ?? extractDate(normalizeMedicalText(eligible[signatureIndex - 1]))) : undefined);
+    if (date) return date;
+  }
+  const longLines = eligible.filter((line) => /ngay\s+\d{1,2}\s+thang\s+\d{1,2}\s+nam\s+\d{4}/i.test(normalizeMedicalText(line)));
+  for (const line of longLines) {
+    if (/tai kham|hen kham/i.test(normalizeMedicalText(line))) continue;
+    const date = extractDate(line) ?? extractDate(normalizeMedicalText(line));
+    if (date) return date;
+  }
+}
+
+function extractSection(text: string, start: RegExp, stop: RegExp): string | undefined {
+  const lines = text.split(/\r?\n/);
+  const startIndex = lines.findIndex((line) => start.test(normalizeMedicalText(line)));
+  if (startIndex < 0) return;
+  const firstLine = lines[startIndex];
+  const colon = firstLine.search(/[:：]/);
+  const output = colon >= 0 ? [firstLine.slice(colon + 1).trim()] : [];
+  for (let i = startIndex + 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    const norm = normalizeMedicalText(line);
+    if (stop.test(norm) || /^(?:thuoc|medication|ngay kham|ngay xet nghiem|ngay lap)(?:\s|$)/.test(norm)) break;
+    if (line) output.push(line);
+  }
+  const value = output.join('\n').trim();
+  return value || undefined;
+}
+
+function findFacility(text: string): string | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    const normalized = normalizeMedicalText(trimmed);
+    if (!/(benh vien|phong kham|trung tam y te)/i.test(normalized) || /^(dia chi|co so y te|address)\b/.test(normalized)) continue;
+    let value = trimmed.replace(/\s+Ph[oò]ng\s*[:：].*$/i, '').replace(/\s+(?:Địa chỉ|Dia chi|Address|ĐT|Điện thoại|Dien thoai|Tel)\s*[:：].*$/i, '').trim();
+    value = value.replace(/^(?:Bệnh viện|Phòng khám|Trung tâm y tế)\s*[:：]\s*/i, '');
+    if (/^(?:địa chỉ|dia chi|address)\b/i.test(normalizeMedicalText(value))) continue;
+    return value || undefined;
+  }
+  const labeled = labeledValue(text, ['co so y te', 'benh vien', 'phong kham', 'facility', 'ten don vi']);
+  return labeled?.replace(/^(?:cơ sở y tế|bệnh viện|phòng khám|facility|tên đơn vị)\s*[:：-]?\s*/i, '').trim();
+}
+
 export function parseMedicalText(text: string, members: Member[] = []): OcrFields {
   const normalized = normalizeMedicalText(text);
   let memberId: string | undefined;
@@ -75,16 +123,25 @@ export function parseMedicalText(text: string, members: Member[] = []): OcrField
     if (nameMatch || dobMatch) { memberId = member.id; break; }
   }
   const dobSpans = [...text.matchAll(/(?:ngay sinh|sinh ngay|date of birth|dob)\s*[:：-]?\s*(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{4})/gi)].map((m) => m[1]);
-  const dateLines = text.split(/\r?\n/).filter((line) => !/(ngay sinh|sinh ngay|date of birth|\bdob\b)/i.test(normalizeMedicalText(line)));
-  const visit = labeledDate(dateLines.join('\n'), ['ngay kham', 'ngay kham benh', 'ngay tiep nhan', 'ngay xet nghiem', 'ngay lap', 'ngay dieu tri']);
+  const visit = dateForVisit(text);
   const followUpDate = labeledDate(text, ['tai kham', 'hen kham', 'hen tai kham', 'ngay tai kham']);
   let type: string | undefined;
   if (/toa thuoc|don thuoc|prescription/.test(normalized)) type = 'Toa thuốc';
   else if (/ket qua xet nghiem|phieu xet nghiem|xet nghiem|laboratory/.test(normalized)) type = 'Xét nghiệm';
   else if (/phieu kham|giay kham|kham benh|chan doan/.test(normalized)) type = 'Khám bệnh';
-  const facility = labeledValue(text, ['co so y te', 'benh vien', 'phong kham', 'facility', 'ten don vi']);
-  const diagnosis = labeledValue(text, ['chan doan', 'benh ly', 'diagnosis', 'ket luan']);
-  const medication = labeledValue(text, ['thuoc', 'thuoc dieu tri', 'don thuoc', 'medication', 'chinh']);
+  const facility = findFacility(text);
+  const diagnosis = extractSection(text, /^(?:cdxd|chan doan xac dinh|chan doan)\b/, /^(?:\d+[.)]?\s|cong khoan|loi dan|ngay tai kham|tai kham)/) ?? labeledValue(text, ['chan doan', 'benh ly', 'diagnosis', 'ket luan']);
+  const medicationStart = /^(?:\d+[.)]?\s*\S|thuoc\s*[:：])/;
+  const medicationStop = /^(?:cong khoan|loi dan|ngay tai kham|tai kham|ngay\s+\d{1,2}\s+thang\s+\d{1,2}\s+nam\s+\d{4}|bac si|ky ten)/;
+  const medicationLines: string[] = [];
+  let inMedication = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim(), norm = normalizeMedicalText(line);
+    if (medicationStop.test(norm)) { if (inMedication) break; continue; }
+    if (medicationStart.test(norm)) inMedication = true;
+    if (inMedication && line) medicationLines.push(line);
+  }
+  const medication = medicationLines.length ? medicationLines.join('\n') : labeledValue(text, ['thuoc dieu tri', 'thuoc', 'medication']);
   const populated = [memberId, type, visit, facility, diagnosis, medication, followUpDate].filter(Boolean).length;
   return { memberId, type, date: visit, facility, diagnosis, medication, followUpDate, confidence: populated >= 4 ? 'high' : populated >= 2 ? 'medium' : 'low' };
 }
@@ -107,8 +164,10 @@ export async function readDocument(file: File, progress: (message: string) => vo
     progress('PDF ít văn bản; đang chuyển tối đa 3 trang thành ảnh…');
     const canvases: HTMLCanvasElement[] = [];
     for (let pageNum = 1; pageNum <= Math.min(pdf.numPages, 3); pageNum++) {
-      const page = await pdf.getPage(pageNum), viewport = page.getViewport({ scale: 1.6 });
-      const canvas = document.createElement('canvas'); canvas.width = viewport.width; canvas.height = viewport.height;
+      const page = await pdf.getPage(pageNum), base = page.getViewport({ scale: 2.5 });
+      const scale = Math.min(1, 8192 / base.width, 8192 / base.height, Math.sqrt(40_000_000 / (base.width * base.height)));
+      const viewport = page.getViewport({ scale: 2.5 * scale });
+      const canvas = document.createElement('canvas'); canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
       await page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport }).promise; canvases.push(canvas);
     }
     return runTesseract(canvases, progress);
@@ -128,7 +187,35 @@ async function runTesseract(source: File | HTMLCanvasElement[], progress: (messa
   });
   try {
     let text = '';
-    for (const item of Array.isArray(source) ? source : [source]) text += (await worker.recognize(item)).data.text + '\n';
+    await worker.setParameters({ tessedit_pageseg_mode: '6' as import('tesseract.js').PSM, preserve_interword_spaces: '1' });
+    for (const item of Array.isArray(source) ? source : [source]) text += (await worker.recognize(await preprocess(item))).data.text + '\n';
     return text;
   } finally { await worker.terminate(); }
+}
+
+async function preprocess(source: File | HTMLCanvasElement): Promise<HTMLCanvasElement | File> {
+  const canvas = document.createElement('canvas');
+  let width: number, height: number;
+  if (source instanceof HTMLCanvasElement) { width = source.width; height = source.height; }
+  else {
+    let bitmap: ImageBitmap;
+    try { bitmap = await createImageBitmap(source); } catch { return source; }
+    width = bitmap.width; height = bitmap.height;
+    canvas.width = width; canvas.height = height;
+    const imageContext = canvas.getContext('2d', { willReadFrequently: true });
+    if (!imageContext) { bitmap.close(); return source; }
+    imageContext.drawImage(bitmap, 0, 0); bitmap.close();
+  }
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return source;
+  if (source instanceof HTMLCanvasElement) ctx.drawImage(source, 0, 0);
+  const image = ctx.getImageData(0, 0, width, height);
+  for (let i = 0; i < image.data.length; i += 4) {
+    const gray = 0.299 * image.data[i] + 0.587 * image.data[i + 1] + 0.114 * image.data[i + 2];
+    const contrasted = Math.max(0, Math.min(255, (gray - 128) * 1.18 + 128));
+    image.data[i] = image.data[i + 1] = image.data[i + 2] = contrasted;
+  }
+  ctx.putImageData(image, 0, 0);
+  return canvas;
 }
