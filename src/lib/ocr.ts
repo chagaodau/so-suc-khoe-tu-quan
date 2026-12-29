@@ -94,6 +94,8 @@ export async function readDocument(file: File, progress: (message: string) => vo
   if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
     progress('Đang đọc văn bản có sẵn trong PDF…');
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const worker = await import('pdfjs-dist/legacy/build/pdf.worker.min.mjs?url');
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
     const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
     let text = '';
     for (let pageNum = 1; pageNum <= Math.min(pdf.numPages, 3); pageNum++) {
