@@ -90,9 +90,12 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [selectedMemberId, setSelectedMemberId] = useState('');
+  const [selectedDocumentId, setSelectedDocumentId] = useState('');
   const [syncMeta, setSyncMeta] = useState<SyncMetadata | null>(null);
   const [syncStatus, setSyncStatus] = useState('Chưa kết nối Google Drive');
   const [syncError, setSyncError] = useState('');
+  const [driveTokenVersion, setDriveTokenVersion] = useState(0);
+  const attemptedAutoReconnect = useRef(false);
   const [remoteEnvelope, setRemoteEnvelope] = useState<VaultEnvelope | null>(null);
   const [remotePointer, setRemotePointer] = useState<DrivePointer | undefined>();
   const [remoteLocation, setRemoteLocation] = useState<{ folderId: string; pointerId?: string } | null>(null);
@@ -143,11 +146,16 @@ export default function App() {
   }, [lock, mode]);
 
   useEffect(() => {
-    if (mode !== 'app' || !data || (data.settings.storageProvider !== 'google-drive' && !syncMeta) || hasDriveToken()) return;
+    if (mode !== 'app' || view !== 'settings' || !data || attemptedAutoReconnect.current ||
+        (data.settings.storageProvider !== 'google-drive' && !syncMeta) || hasDriveToken()) return;
+    attemptedAutoReconnect.current = true;
     let cancelled = false;
-    void connectDrive('none').then(() => { if (!cancelled) setSyncStatus('Đã tự kết nối lại Google Drive'); }).catch(() => { if (!cancelled) setSyncStatus('Cần kết nối lại Google Drive'); });
+    setSyncStatus('Đã thử khôi phục phiên Google Drive…');
+    void connectDrive('').then(() => {
+      if (!cancelled) { setDriveTokenVersion((version) => version + 1); setSyncStatus('Đã tự kết nối lại Google Drive'); }
+    }).catch(() => { if (!cancelled) setSyncStatus('Cần kết nối lại Google Drive'); });
     return () => { cancelled = true; };
-  }, [mode, data?.settings.storageProvider, syncMeta]);
+  }, [mode, view, data?.settings.storageProvider, syncMeta]);
 
   const persistData = useCallback(async (next: AppData) => {
     setData(next);
@@ -166,6 +174,7 @@ export default function App() {
     setSyncError(''); setSyncStatus('Đang kết nối Google Drive…');
     try {
       await connectDrive();
+      setDriveTokenVersion((version) => version + 1);
       const remote = await inspectDrive();
       setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
       setRemotePointer(remote.pointer); setRemoteEnvelope(remote.snapshot ?? null);
@@ -432,6 +441,7 @@ export default function App() {
             upcomingCount={upcoming.length}
             onOpenMembers={() => setView('members')}
             onOpenDocuments={() => setView('documents')}
+            onOpenDocument={(id) => { setSelectedDocumentId(id); setView('documents'); }}
           />
         )}
         {view === 'members' && (
@@ -442,7 +452,7 @@ export default function App() {
             onChange={persistData}
           />
         )}
-        {view === 'documents' && <DocumentsView data={data} onChange={persistData} dataKey={dataKey} />}
+        {view === 'documents' && <DocumentsView data={data} onChange={persistData} dataKey={dataKey} selectedDocumentId={selectedDocumentId} onSelectedDocumentChange={setSelectedDocumentId} />}
         {view === 'reminders' && <RemindersView data={data} onOpenMembers={() => setView('members')} />}
         {view === 'ai' && <AiView data={data} />}
         {view === 'settings' && (
@@ -459,9 +469,10 @@ export default function App() {
             syncError={syncError}
             syncMeta={syncMeta}
             hasToken={hasDriveToken()}
+            tokenVersion={driveTokenVersion}
             onConnect={connectGoogleDrive}
             onSync={() => syncDrive()}
-            onDisconnect={async () => { disconnectDrive(); setRemoteEnvelope(null); setSyncStatus('Google Drive đã ngắt kết nối'); await saveSyncMetadata(null); setSyncMeta(null); }}
+            onDisconnect={async () => { disconnectDrive(); setDriveTokenVersion((version) => version + 1); setRemoteEnvelope(null); setSyncStatus('Google Drive đã ngắt kết nối'); await saveSyncMetadata(null); setSyncMeta(null); }}
             onUseRemote={chooseDriveVersion}
             onKeepLocal={chooseLocalVersion}
             conflict={Boolean(remoteEnvelope)}
@@ -524,11 +535,12 @@ function DriveRestoreBox({ onConnect, envelope, error, status, onRestore }: { on
   return <section className="restore-box"><h2>Khôi phục từ Google Drive</h2><p>{status}</p>{!envelope ? <button type="button" onClick={() => void onConnect()}>Kết nối Google Drive</button> : <form className="form-stack" onSubmit={submit}><label>Cách mở khóa<select value={method} onChange={(e) => setMethod(e.target.value as 'password' | 'recovery')}><option value="password">Mật khẩu chính</option><option value="recovery">Mã khôi phục</option></select></label><label>Mật khẩu hoặc mã khôi phục<input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} required /></label>{message && <p className="error">{message}</p>}<button className="primary" disabled={busy}>{busy ? 'Đang mở kho…' : 'Mở và lưu kho trên thiết bị'}</button></form>}{error && <p className="error">{error}</p>}</section>;
 }
 
-function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments }: {
+function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpenDocument }: {
   data: AppData;
   upcomingCount: number;
   onOpenMembers: () => void;
   onOpenDocuments: () => void;
+  onOpenDocument: (id: string) => void;
 }) {
   const needsReview = data.documents.filter((doc) => doc.needsReview).length;
   return (
@@ -562,27 +574,23 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments }: {
       {data.documents.length === 0
         ? <p className="empty">Chưa có chứng từ nào. Thêm hồ sơ đầu tiên trong mục Hồ sơ.</p>
         : [...data.documents].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 3).map((doc) => (
-          <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} />
+          <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onOpen={() => onOpenDocument(doc.id)} />
         ))}
     </section>
   );
 }
 
-function DocumentCard({ doc, member, onDelete, onAttachment }: { doc: HealthDocument; member?: Member; onDelete?: () => void; onAttachment?: (open: boolean) => void }) {
+function DocumentCard({ doc, member, onOpen }: { doc: HealthDocument; member?: Member; onOpen: () => void }) {
+  const status = doc.needsReview ? 'Cần xem lại' : doc.attachmentRef?.state === 'pending' ? 'Chờ đồng bộ' : doc.attachmentRef?.state === 'missing' ? 'Thiếu tệp' : doc.attachmentRef?.state === 'synced' ? 'Đã đồng bộ' : doc.attachmentDataUrl ? 'Trên thiết bị' : 'Đã lưu';
   return (
-    <article className="card document-card">
-      <div>
-        <strong>{doc.type}</strong>
-        <span>{member?.name ?? 'Chưa phân loại'} · {formatDate(doc.date)}</span>
-        {doc.facility && <span>{doc.facility}</span>}
-        {doc.diagnosis && <p>{doc.diagnosis}</p>}
-        {doc.medication && <p><b>Thuốc:</b> {doc.medication}</p>}
-        {doc.followUpDate && <p><b>Tái khám:</b> {formatDate(doc.followUpDate)}</p>}
-        {doc.needsReview && <span className="review-badge">Cần xem lại</span>}
-        {(doc.attachmentDataUrl || doc.attachmentRef) && <><span>Chứng từ: {doc.attachmentRef?.state === 'synced' ? 'đã đồng bộ Drive' : doc.attachmentRef?.state === 'missing' ? 'thiếu tệp' : doc.attachmentRef ? 'đang chờ đồng bộ' : 'trên thiết bị'}</span><div className="button-row"><button type="button" onClick={() => onAttachment?.(true)}>Xem chứng từ</button><button type="button" onClick={() => onAttachment?.(false)}>Tải chứng từ</button></div></>}
-      </div>
-      {onDelete && <button className="danger ghost" onClick={onDelete}>Xóa</button>}
-    </article>
+    <button type="button" className="card document-row" onClick={onOpen} aria-label={`Mở ${doc.type}`}>
+      <strong className="document-type">{doc.type}</strong>
+      <span>{member?.name ?? 'Chưa phân loại'}</span>
+      <span>{formatDate(doc.date)}</span>
+      <span className="document-facility" title={doc.facility}>{doc.facility || 'Chưa có cơ sở'}</span>
+      <span className={doc.needsReview ? 'review-badge' : 'document-status'}>{status}</span>
+      <span className="document-chevron" aria-hidden="true">›</span>
+    </button>
   );
 }
 
@@ -721,7 +729,8 @@ function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member
   );
 }
 
-function DocumentsView({ data, onChange, dataKey }: { data: AppData; onChange: (data: AppData) => Promise<void>; dataKey: CryptoKey | null }) {
+function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelectedDocumentChange }: { data: AppData; onChange: (data: AppData) => Promise<void>; dataKey: CryptoKey | null; selectedDocumentId: string; onSelectedDocumentChange: (id: string) => void }) {
+  const selectedDocument = data.documents.find((doc) => doc.id === selectedDocumentId);
   const [showForm, setShowForm] = useState(false);
   const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
   const [attachment, setAttachment] = useState<File | null>(null);
@@ -834,9 +843,23 @@ function DocumentsView({ data, onChange, dataKey }: { data: AppData; onChange: (
       )}
       {data.documents.length === 0 ? <p className="empty">Chưa có chứng từ nào.</p> : [...data.documents]
         .sort((a, b) => b.date.localeCompare(a.date))
-        .map((doc) => <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onDelete={() => onChange({ ...data, documents: data.documents.filter((item) => item.id !== doc.id) })} onAttachment={(open) => { const preview = open ? window.open('', '_blank') : null; void (async () => { try { const bytes = await getAttachmentBytes(doc, dataKey!); const inlineMime = doc.attachmentDataUrl?.match(/^data:([^;,]+)/)?.[1]; const blob = new Blob([bytes.slice().buffer], { type: doc.attachmentRef?.mimeType ?? inlineMime ?? 'application/octet-stream' }); const url = URL.createObjectURL(blob); if (open && preview) preview.location.href = url; else { preview?.close(); const link = document.createElement('a'); link.href = url; link.download = doc.attachmentName ?? 'chung-tu'; link.click(); } window.setTimeout(() => URL.revokeObjectURL(url), 60_000); } catch (caught) { preview?.close(); window.alert(caught instanceof Error ? caught.message : 'Không mở được chứng từ.'); } })(); }} />)}
+        .map((doc) => <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onOpen={() => onSelectedDocumentChange(doc.id)} />)}
+      {selectedDocument && <DocumentDetail doc={selectedDocument} member={data.members.find((member) => member.id === selectedDocument.memberId)} onClose={() => onSelectedDocumentChange('')} onDelete={() => { void onChange({ ...data, documents: data.documents.filter((item) => item.id !== selectedDocument.id) }); onSelectedDocumentChange(''); }} onAttachment={(open) => {
+        const doc = selectedDocument;
+        const preview = open ? window.open('', '_blank') : null;
+        void (async () => { try { if (!dataKey) throw new Error('Kho chưa mở khóa.'); const bytes = await getAttachmentBytes(doc, dataKey); const inlineMime = doc.attachmentDataUrl?.match(/^data:([^;,]+)/)?.[1]; const blob = new Blob([bytes.slice().buffer], { type: doc.attachmentRef?.mimeType ?? inlineMime ?? 'application/octet-stream' }); const url = URL.createObjectURL(blob); if (open && preview) preview.location.href = url; else { preview?.close(); const link = document.createElement('a'); link.href = url; link.download = doc.attachmentName ?? 'chung-tu'; link.click(); } window.setTimeout(() => URL.revokeObjectURL(url), 60_000); } catch (caught) { preview?.close(); window.alert(caught instanceof Error ? caught.message : 'Không mở được chứng từ.'); } })();
+      }} />}
     </section>
   );
+}
+
+function DocumentDetail({ doc, member, onClose, onDelete, onAttachment }: { doc: HealthDocument; member?: Member; onClose: () => void; onDelete: () => void; onAttachment: (open: boolean) => void }) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="card document-detail" role="dialog" aria-modal="true" aria-labelledby="document-detail-title">
+    <div className="section-heading"><div><p className="eyebrow">Chi tiết chứng từ</p><h2 id="document-detail-title">{doc.type}</h2></div><button type="button" aria-label="Đóng" onClick={onClose}>×</button></div>
+    <dl className="document-fields"><div><dt>Thành viên</dt><dd>{member?.name ?? 'Chưa phân loại'}</dd></div><div><dt>Ngày khám</dt><dd>{formatDate(doc.date)}</dd></div><div><dt>Cơ sở khám</dt><dd>{doc.facility || 'Chưa ghi'}</dd></div><div><dt>Trạng thái</dt><dd>{doc.needsReview ? 'Cần xem lại' : 'Đã ghi nhận'}</dd></div><div><dt>Chẩn đoán</dt><dd>{doc.diagnosis || 'Chưa ghi'}</dd></div><div><dt>Thuốc</dt><dd>{doc.medication || 'Chưa ghi'}</dd></div><div><dt>Tái khám</dt><dd>{doc.followUpDate ? formatDate(doc.followUpDate) : 'Không có lịch'}</dd></div></dl>
+    {(doc.attachmentDataUrl || doc.attachmentRef) && <div className="form-stack"><strong>Tệp đính kèm: {doc.attachmentName ?? 'Chứng từ'}</strong><div className="button-row"><button type="button" onClick={() => onAttachment(true)}>Xem chứng từ</button><button type="button" onClick={() => onAttachment(false)}>Tải chứng từ</button></div></div>}
+    <div className="button-row document-detail-actions"><button type="button" className="danger ghost" onClick={onDelete}>Xóa chứng từ</button><button type="button" onClick={onClose}>Quay lại</button></div>
+  </section></div>;
 }
 
 interface ReminderItem { id: string; date: string; title: string; detail: string; kind: 'follow-up' | 'growth' }
@@ -903,7 +926,7 @@ function AiView({ data }: { data: AppData }) {
   );
 }
 
-function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice, syncStatus, syncError, syncMeta, hasToken, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore }: {
+function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore }: {
   data: AppData;
   isSample: boolean;
   envelope: VaultEnvelope | null;
@@ -912,7 +935,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   onEnvelopeChange: (envelope: VaultEnvelope) => void;
   onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>;
   onNotice: (notice: string) => void;
-  syncStatus: string; syncError: string; syncMeta: SyncMetadata | null; hasToken: boolean;
+  syncStatus: string; syncError: string; syncMeta: SyncMetadata | null; hasToken: boolean; tokenVersion: number;
   onConnect: () => Promise<void>; onSync: () => Promise<void>; onDisconnect: () => Promise<void>;
   onUseRemote: () => Promise<void>; onKeepLocal: () => Promise<void>; conflict: boolean;
   driveRestore: VaultEnvelope | null; onDriveRestore: (secret: string, method: 'password' | 'recovery') => Promise<void>;
