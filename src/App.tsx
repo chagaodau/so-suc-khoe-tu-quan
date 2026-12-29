@@ -23,6 +23,7 @@ import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, ins
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
 import type { OcrFields } from './lib/ocr';
+import { DEFAULT_GEMINI_MODEL, mapGeminiFields, requestGemini, suggestGeminiMember } from './lib/gemini';
 
 type View = 'dashboard' | 'members' | 'documents' | 'reminders' | 'ai' | 'settings';
 type SessionMode = 'loading' | 'welcome' | 'create' | 'recoveryCode' | 'restore' | 'unlock' | 'app' | 'sample';
@@ -715,12 +716,15 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
   const [ocrSuggestedMember, setOcrSuggestedMember] = useState('');
   const [autoFilled, setAutoFilled] = useState<Set<string>>(new Set());
   const [ocrConfidence, setOcrConfidence] = useState<OcrFields['confidence'] | null>(null);
+  const [showAiConsent, setShowAiConsent] = useState(false);
+  const [aiConsent, setAiConsent] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
   function updateField(name: keyof typeof fields, value: string | boolean) {
     setFields((current) => ({ ...current, [name]: value }));
     setAutoFilled((current) => { const next = new Set(current); next.delete(name); return next; });
   }
   async function selectAttachment(file?: File) {
-    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: todayIso(), facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null);
+    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: todayIso(), facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null); setShowAiConsent(false); setAiConsent(false);
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) { setOcrError('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.'); return; }
     setOcrStatus('Đang chuẩn bị OCR trên thiết bị…');
@@ -742,6 +746,25 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
       setOcrError(caught instanceof Error ? caught.message : 'OCR không thành công. Bạn vẫn có thể nhập thủ công và lưu tệp.');
       setOcrStatus('OCR gặp lỗi; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
     }
+  }
+  async function runGemini() {
+    if (!attachment || !aiConsent) return;
+    const apiKey = data.settings.geminiApiKey?.trim();
+    if (!apiKey) { setOcrError('Chưa lưu API key. Hãy thêm key trong Cài đặt → AI đọc chứng từ.'); setShowAiConsent(false); return; }
+    setAiBusy(true); setOcrError(''); setOcrStatus('Đang gửi chứng từ trực tiếp đến Google Gemini…');
+    try {
+      const result = await requestGemini(attachment, apiKey, data.settings.geminiModel?.trim() || DEFAULT_GEMINI_MODEL);
+      const mapped = mapGeminiFields(result);
+      const filled = new Set<string>();
+      const next: Partial<typeof fields> = {};
+      for (const [key, value] of Object.entries(mapped) as Array<[keyof typeof mapped, string]>) if (value) { (next as Record<string, unknown>)[key] = value; filled.add(key); }
+      setFields((current) => ({ ...current, ...next, needsReview: true }));
+      setAutoFilled(filled); setOcrSuggestedMember(suggestGeminiMember(result, data.members)); setOcrText(result.rawText ?? '');
+      setOcrStatus('Gemini đã trích xuất. Hãy kiểm tra kỹ mọi trường được tự điền trước khi lưu.'); setShowAiConsent(false); setAiConsent(false);
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message.replaceAll(data.settings.geminiApiKey ?? '\u0000', '[đã ẩn]') : 'Không đọc được chứng từ bằng Gemini.';
+      setOcrError(message); setOcrStatus('AI đọc chứng từ gặp lỗi; bạn vẫn có thể dùng PaddleOCR hoặc nhập thủ công.');
+    } finally { setAiBusy(false); }
   }
   async function addDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -786,6 +809,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
           <label>Ngày tái khám{autoFilled.has('followUpDate') && <small> · Tự điền</small>}<input value={fields.followUpDate} onChange={(e) => updateField('followUpDate', e.target.value)} type="date" /></label>
           <label>Ảnh/file chứng từ<input type="file" accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf" onChange={(e) => void selectAttachment(e.target.files?.[0])} /></label>
           {attachment && <small>Đính kèm: {attachment.name} · {Math.ceil(attachment.size / 1024)} KB</small>}
+          {attachment && <div className="form-stack"><button type="button" disabled={attachment.size > 8 * 1024 * 1024} onClick={() => { setShowAiConsent(true); setAiConsent(false); }}>Nhờ AI đọc giúp</button>{showAiConsent && <div className="warning"><strong>Gửi chứng từ cho Google Gemini?</strong><p>Tệp: {attachment.name} · {Math.ceil(attachment.size / 1024)} KB · {attachment.type || 'không rõ loại'}. Mô hình: {data.settings.geminiModel?.trim() || DEFAULT_GEMINI_MODEL}.</p><p>Toàn bộ tệp sẽ được gửi trực tiếp từ trình duyệt đến Google để trích xuất. Tùy loại tài khoản/dịch vụ, Google có thể dùng dữ liệu để cải thiện sản phẩm hoặc con người xem xét; với hồ sơ y tế, nên dùng dự án API trả phí và xem chính sách hiện hành.</p><label className="check-row"><input type="checkbox" checked={aiConsent} onChange={(event) => setAiConsent(event.target.checked)} /> Tôi đồng ý gửi tệp này cho Google Gemini</label><div className="button-row"><button type="button" disabled={!aiConsent || aiBusy} onClick={() => void runGemini()}>{aiBusy ? 'Đang đọc…' : 'Xác nhận gửi và đọc'}</button><button type="button" onClick={() => { setShowAiConsent(false); setAiConsent(false); }}>Hủy</button></div></div>}</div>}
           <div className="info-box">PaddleOCR xử lý ảnh/PDF ngay trên thiết bị; chứng từ không được tải lên. Lần đầu dùng, trình duyệt tải mô hình OCR tiếng Việt từ máy chủ mô hình; kích thước tải xuống thay đổi theo cấu hình và SDK không công bố tổng dung lượng cố định. Mô hình có thể được trình duyệt cache.{ocrStatus && <p role="status">{ocrStatus}</p>}{ocrError && <p className="error" role="alert">{ocrError}</p>}{ocrConfidence && <p>{ocrConfidence === 'low' ? 'Độ tin cậy thấp: vui lòng kiểm tra kỹ hoặc nhập lại.' : 'OCR có thể sai; hãy kiểm tra từng trường trước khi lưu.'}</p>}</div>
           {ocrText && <details><summary>Văn bản OCR thô để đối chiếu</summary><pre className="ocr-text">{ocrText}</pre></details>}
           <label className="check-row"><input checked={fields.needsReview} onChange={(e) => updateField('needsReview', e.target.checked)} type="checkbox" /> Đánh dấu cần xem lại</label>
@@ -878,6 +902,8 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   driveRestore: VaultEnvelope | null; onDriveRestore: (secret: string, method: 'password' | 'recovery') => Promise<void>;
 }) {
   const [message, setMessage] = useState('');
+  const [geminiKeyDraft, setGeminiKeyDraft] = useState(data.settings.geminiApiKey ?? '');
+  const [geminiModelDraft, setGeminiModelDraft] = useState(data.settings.geminiModel ?? DEFAULT_GEMINI_MODEL);
   async function updateSettings(patch: Partial<AppData['settings']>) {
     await onChange({ ...data, settings: { ...data.settings, ...patch } });
   }
@@ -925,6 +951,16 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
             <label className="file-button">Đổi ảnh gia đình<input type="file" accept="image/*" onChange={(event) => event.target.files?.[0] && changeFamilyPhoto(event.target.files[0])} /></label>
           </div>
         )}
+      </SettingsGroup>
+      <SettingsGroup title="AI đọc chứng từ">
+        <p>Gemini là tùy chọn. Tệp chỉ được gửi khi bạn xác nhận riêng trong biểu mẫu chứng từ. Dữ liệu y tế có thể được xử lý theo điều khoản tài khoản Google; free tier có thể dùng dữ liệu để cải thiện sản phẩm và con người xem xét. Khuyến nghị dùng dự án API trả phí cho hồ sơ y tế.</p>
+        <p><a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">Tạo API key trong Google AI Studio</a></p>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void updateSettings({ geminiApiKey: geminiKeyDraft.trim(), geminiModel: geminiModelDraft.trim() || DEFAULT_GEMINI_MODEL }).then(() => setMessage('Đã lưu cài đặt Gemini trong kho mã hóa.')); }}>
+          <label>Gemini API key<input type="password" autoComplete="new-password" value={geminiKeyDraft} onChange={(event) => setGeminiKeyDraft(event.target.value)} placeholder="Dán API key của bạn" /></label>
+          <label>Tên model<input value={geminiModelDraft} onChange={(event) => setGeminiModelDraft(event.target.value)} placeholder={DEFAULT_GEMINI_MODEL} /></label>
+          <div className="button-row"><button type="submit">Lưu cài đặt AI</button><button type="button" disabled={!data.settings.geminiApiKey && !geminiKeyDraft} onClick={() => { setGeminiKeyDraft(''); void updateSettings({ geminiApiKey: '' }).then(() => setMessage('Đã xóa API key khỏi kho mã hóa.')); }}>Xóa API key đã lưu</button></div>
+        </form>
+        <small>Key được lưu trong payload AppData mã hóa của kho này. Không ghi key vào nhật ký ứng dụng.</small>
       </SettingsGroup>
       <SettingsGroup title="Bảo mật & khóa">
         <p>Kho tự khóa sau 5 phút không thao tác. Dữ liệu được mã hóa AES-GCM 256; mật khẩu được xử lý bằng PBKDF2-SHA256.</p>

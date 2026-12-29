@@ -56,6 +56,8 @@ export interface AppSettings {
   remindFollowUps: boolean;
   remindGrowth: boolean;
   storageProvider: 'local' | 'google-drive' | 'onedrive';
+  geminiApiKey?: string;
+  geminiModel?: string;
 }
 
 export interface AppData {
