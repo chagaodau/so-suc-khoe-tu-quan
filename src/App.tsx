@@ -708,7 +708,7 @@ function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member
 
 function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: AppData) => Promise<void> }) {
   const [showForm, setShowForm] = useState(false);
-  const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: todayIso(), facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
+  const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
   const [attachment, setAttachment] = useState<File | null>(null);
   const [ocrText, setOcrText] = useState('');
   const [ocrStatus, setOcrStatus] = useState('');
@@ -716,6 +716,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
   const [ocrSuggestedMember, setOcrSuggestedMember] = useState('');
   const [autoFilled, setAutoFilled] = useState<Set<string>>(new Set());
   const [ocrConfidence, setOcrConfidence] = useState<OcrFields['confidence'] | null>(null);
+  const [followUpMode, setFollowUpMode] = useState<'none' | 'date'>('none');
   const [showAiConsent, setShowAiConsent] = useState(false);
   const [aiConsent, setAiConsent] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
@@ -724,7 +725,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
     setAutoFilled((current) => { const next = new Set(current); next.delete(name); return next; });
   }
   async function selectAttachment(file?: File) {
-    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: todayIso(), facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null); setShowAiConsent(false); setAiConsent(false);
+    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null); setShowAiConsent(false); setAiConsent(false); setFollowUpMode('none');
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) { setOcrError('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.'); return; }
     setOcrStatus('Đang chuẩn bị OCR trên thiết bị…');
@@ -739,7 +740,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
         const value = parsed[key];
         if (value) { next[key] = value; filled.add(key); }
       }
-      setFields((current) => ({ ...current, ...next, needsReview: true }));
+      setFields((current) => ({ ...current, ...next, needsReview: true })); if (next.followUpDate) setFollowUpMode('date');
       setAutoFilled(filled); setOcrSuggestedMember(parsed.memberId ?? ''); setOcrConfidence(parsed.confidence);
       setOcrStatus(text.trim().length >= 20 ? 'Đã đọc xong bằng PaddleOCR v2. Hãy kiểm tra các trường được tự điền.' : 'Không tìm thấy đủ văn bản; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
     } catch (caught) {
@@ -758,7 +759,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
       const filled = new Set<string>();
       const next: Partial<typeof fields> = {};
       for (const [key, value] of Object.entries(mapped) as Array<[keyof typeof mapped, string]>) if (value) { (next as Record<string, unknown>)[key] = value; filled.add(key); }
-      setFields((current) => ({ ...current, ...next, needsReview: true }));
+      setFields((current) => ({ ...current, ...next, needsReview: true })); setFollowUpMode(next.followUpDate ? 'date' : 'none'); setOcrConfidence(null);
       setAutoFilled(filled); setOcrSuggestedMember(suggestGeminiMember(result, data.members)); setOcrText(result.rawText ?? '');
       setOcrStatus('Gemini đã trích xuất. Hãy kiểm tra kỹ mọi trường được tự điền trước khi lưu.'); setShowAiConsent(false); setAiConsent(false);
     } catch (caught) {
@@ -783,7 +784,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
       facility: fields.facility.trim(),
       diagnosis: fields.diagnosis.trim(),
       medication: fields.medication.trim(),
-      followUpDate: fields.followUpDate,
+      followUpDate: followUpMode === 'date' ? fields.followUpDate : '',
       needsReview: fields.needsReview,
       attachmentName,
       attachmentDataUrl,
@@ -806,7 +807,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
           <label>Cơ sở khám{autoFilled.has('facility') && <small> · Tự điền</small>}<input value={fields.facility} onChange={(e) => updateField('facility', e.target.value)} /></label>
           <label>Chẩn đoán{autoFilled.has('diagnosis') && <small> · Tự điền</small>}<textarea value={fields.diagnosis} onChange={(e) => updateField('diagnosis', e.target.value)} rows={3} /></label>
           <label>Thuốc{autoFilled.has('medication') && <small> · Tự điền</small>}<textarea value={fields.medication} onChange={(e) => updateField('medication', e.target.value)} rows={3} /></label>
-          <label>Ngày tái khám{autoFilled.has('followUpDate') && <small> · Tự điền</small>}<input value={fields.followUpDate} onChange={(e) => updateField('followUpDate', e.target.value)} type="date" /></label>
+          <fieldset className="form-stack"><legend>Ngày tái khám{autoFilled.has('followUpDate') && <small> · Tự điền</small>}</legend><label className="check-row"><input type="radio" name="followUpMode" checked={followUpMode === 'none'} onChange={() => { setFollowUpMode('none'); updateField('followUpDate', ''); }} /> Không tái khám</label><label className="check-row"><input type="radio" name="followUpMode" checked={followUpMode === 'date'} onChange={() => setFollowUpMode('date')} /> Chọn ngày tái khám</label>{followUpMode === 'date' && <input aria-label="Ngày tái khám" value={fields.followUpDate} onChange={(e) => updateField('followUpDate', e.target.value)} type="date" required />}</fieldset>
           <label>Ảnh/file chứng từ<input type="file" accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf" onChange={(e) => void selectAttachment(e.target.files?.[0])} /></label>
           {attachment && <small>Đính kèm: {attachment.name} · {Math.ceil(attachment.size / 1024)} KB</small>}
           {attachment && <div className="form-stack"><button type="button" disabled={attachment.size > 8 * 1024 * 1024} onClick={() => { setShowAiConsent(true); setAiConsent(false); }}>Nhờ AI đọc giúp</button>{showAiConsent && <div className="warning"><strong>Gửi chứng từ cho Google Gemini?</strong><p>Tệp: {attachment.name} · {Math.ceil(attachment.size / 1024)} KB · {attachment.type || 'không rõ loại'}. Mô hình ưu tiên: {data.settings.geminiModel?.trim() || DEFAULT_GEMINI_MODEL}; nếu quá tải, ứng dụng tự thử gemini-3.5-flash-lite rồi gemini-3.1-flash-lite.</p><p>Toàn bộ tệp sẽ được gửi trực tiếp từ trình duyệt đến Google để trích xuất. Tùy loại tài khoản/dịch vụ, Google có thể dùng dữ liệu để cải thiện sản phẩm hoặc con người xem xét; với hồ sơ y tế, nên dùng dự án API trả phí và xem chính sách hiện hành.</p><label className="check-row"><input type="checkbox" checked={aiConsent} onChange={(event) => setAiConsent(event.target.checked)} /> Tôi đồng ý gửi tệp này cho Google Gemini</label><div className="button-row"><button type="button" disabled={!aiConsent || aiBusy} onClick={() => void runGemini()}>{aiBusy ? 'Đang đọc…' : 'Xác nhận gửi và đọc'}</button><button type="button" onClick={() => { setShowAiConsent(false); setAiConsent(false); }}>Hủy</button></div></div>}</div>}

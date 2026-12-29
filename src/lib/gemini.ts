@@ -24,7 +24,7 @@ export function buildGeminiRequest(file: File, base64: string) {
   if (file.size > 8 * 1024 * 1024) throw new Error('Chứng từ lớn hơn 8 MB.');
   return {
     contents: [{ parts: [
-      { text: 'Đọc chứng từ y tế trong tệp đính kèm. Chỉ trích xuất thông tin nhìn thấy rõ, không suy đoán hoặc bịa. Trả về các chuỗi rỗng khi không có/không rõ. Phân biệt ngày sinh, hạn bảo hiểm, ngày khám/ký và ngày tái khám. facility chỉ là tên cơ sở, bỏ địa chỉ, điện thoại và phòng. diagnosis gồm mã ICD nếu có. medication là đầy đủ danh sách thuốc được đánh số, gồm liều, số lượng và cách dùng, giữ từng thuốc trên một dòng; loại bỏ Cộng khoản/lời dặn trừ khi đó là chỉ dẫn của thuốc. rawText ngắn và tùy chọn.' },
+      { text: 'Đọc chứng từ y tế trong tệp đính kèm. Chỉ trích xuất thông tin nhìn thấy rõ, không suy đoán hoặc bịa. Trả về các chuỗi rỗng khi không có/không rõ. Phân biệt ngày sinh, hạn bảo hiểm, ngày khám/ký và ngày tái khám. facility chỉ là tên cơ sở, bỏ địa chỉ, điện thoại và phòng. diagnosis gồm mã ICD nếu có. medication là đầy đủ danh sách thuốc được đánh số, gồm liều, số lượng và cách dùng, giữ từng thuốc trên một dòng; loại bỏ Cộng khoản/lời dặn trừ khi đó là chỉ dẫn của thuốc. Hãy kiểm tra mọi trang, đặc biệt trang cuối, để tìm nhãn Ngày tái khám kèm thứ/ngày/tháng/năm và chuyển thành YYYY-MM-DD; không nhầm với lời dặn tái khám khi triệu chứng không giảm. visitDate là ngày khám hoặc ngày ký đơn, không dùng ngày hiện tại. rawText ngắn và tùy chọn.' },
       { inline_data: { mime_type: mimeType, data: base64 } },
     ] }],
     generationConfig: {
