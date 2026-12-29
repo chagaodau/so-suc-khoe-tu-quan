@@ -99,7 +99,7 @@ function findFacility(text: string): string | undefined {
     const trimmed = line.trim();
     const normalized = normalizeMedicalText(trimmed);
     if (!/(benh vien|phong kham|trung tam y te)/i.test(normalized) || /^(dia chi|co so y te|address)\b/.test(normalized)) continue;
-    let value = trimmed.replace(/\s+Ph[oò]ng\s*[:：].*$/i, '').replace(/\s+(?:Địa chỉ|Dia chi|Address|ĐT|Điện thoại|Dien thoai|Tel)\s*[:：].*$/i, '').trim();
+    let value = trimmed.replace(/^.*?((?:PHÒNG KHÁM|PHONG KHAM|BỆNH VIỆN|BENH VIEN|TRUNG TÂM Y TẾ|TRUNG TAM Y TE).*)$/i, '$1').replace(/\s+(?:Ph[oò]ng|phdns|p8)\b.*$/i, '').replace(/\s+\d{3,4}\s*-\s*\d{3,4}\b.*$/i, '').replace(/\s+(?:Địa chỉ|Dia chi|Address|ĐT|Điện thoại|Dien thoai|Tel)\s*[:：].*$/i, '').trim();
     value = value.replace(/^(?:Bệnh viện|Phòng khám|Trung tâm y tế)\s*[:：]\s*/i, '');
     if (/^(?:địa chỉ|dia chi|address)\b/i.test(normalizeMedicalText(value))) continue;
     return value || undefined;
@@ -142,6 +142,7 @@ export function parseMedicalText(text: string, members: Member[] = []): OcrField
     if (inMedication && line) medicationLines.push(line);
   }
   const medication = medicationLines.length ? medicationLines.join('\n') : labeledValue(text, ['thuoc dieu tri', 'thuoc', 'medication']);
+  if (!type && medicationLines.length >= 2) type = 'Toa thuốc';
   const populated = [memberId, type, visit, facility, diagnosis, medication, followUpDate].filter(Boolean).length;
   return { memberId, type, date: visit, facility, diagnosis, medication, followUpDate, confidence: populated >= 4 ? 'high' : populated >= 2 ? 'medium' : 'low' };
 }
@@ -164,9 +165,9 @@ export async function readDocument(file: File, progress: (message: string) => vo
     progress('PDF ít văn bản; đang chuyển tối đa 3 trang thành ảnh…');
     const canvases: HTMLCanvasElement[] = [];
     for (let pageNum = 1; pageNum <= Math.min(pdf.numPages, 3); pageNum++) {
-      const page = await pdf.getPage(pageNum), base = page.getViewport({ scale: 2.5 });
+      const page = await pdf.getPage(pageNum), base = page.getViewport({ scale: 2 });
       const scale = Math.min(1, 8192 / base.width, 8192 / base.height, Math.sqrt(40_000_000 / (base.width * base.height)));
-      const viewport = page.getViewport({ scale: 2.5 * scale });
+      const viewport = page.getViewport({ scale: 2 * scale });
       const canvas = document.createElement('canvas'); canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
       await page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport }).promise; canvases.push(canvas);
     }
@@ -179,7 +180,7 @@ export async function readDocument(file: File, progress: (message: string) => vo
 async function runTesseract(source: File | HTMLCanvasElement[], progress: (message: string) => void): Promise<string> {
   progress('Đang tải bộ nhận dạng tiếng Việt trên thiết bị (lần đầu có thể cần mạng)…');
   const { createWorker } = await import('tesseract.js');
-  const worker = await createWorker('vie+eng', 1, {
+  const worker = await createWorker('vie', 1, {
     workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@v6.0.1/dist/worker.min.js',
     corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@v6.1.2',
     langPath: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data',
@@ -187,7 +188,7 @@ async function runTesseract(source: File | HTMLCanvasElement[], progress: (messa
   });
   try {
     let text = '';
-    await worker.setParameters({ tessedit_pageseg_mode: '6' as import('tesseract.js').PSM, preserve_interword_spaces: '1' });
+    await worker.setParameters({ tessedit_pageseg_mode: '3' as import('tesseract.js').PSM, preserve_interword_spaces: '1' });
     for (const item of Array.isArray(source) ? source : [source]) text += (await worker.recognize(await preprocess(item))).data.text + '\n';
     return text;
   } finally { await worker.terminate(); }
@@ -213,7 +214,7 @@ async function preprocess(source: File | HTMLCanvasElement): Promise<HTMLCanvasE
   const image = ctx.getImageData(0, 0, width, height);
   for (let i = 0; i < image.data.length; i += 4) {
     const gray = 0.299 * image.data[i] + 0.587 * image.data[i + 1] + 0.114 * image.data[i + 2];
-    const contrasted = Math.max(0, Math.min(255, (gray - 128) * 1.18 + 128));
+    const contrasted = Math.max(0, Math.min(255, gray));
     image.data[i] = image.data[i + 1] = image.data[i + 2] = contrasted;
   }
   ctx.putImageData(image, 0, 0);
