@@ -27,6 +27,8 @@ export function buildGeminiRequest(file: File, base64: string) {
       { inline_data: { mime_type: mimeType, data: base64 } },
     ] }],
     generationConfig: {
+      thinkingConfig: { thinkingLevel: 'low' },
+      maxOutputTokens: 4096,
       responseMimeType: 'application/json',
       responseSchema: {
         type: 'OBJECT',
