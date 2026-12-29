@@ -176,52 +176,35 @@ export async function readDocument(file: File, progress: (message: string) => vo
       const canvas = document.createElement('canvas'); canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
       await page.render({ canvas, canvasContext: canvas.getContext('2d')!, viewport }).promise; canvases.push(canvas);
     }
-    return runTesseract(canvases, progress);
+    return runPaddleOcr(canvases, progress);
   }
   if (!/^image\/(jpeg|png|webp)$/.test(file.type) && !/\.(jpe?g|png|webp)$/i.test(file.name)) throw new Error('Chỉ hỗ trợ JPG, PNG, WebP và PDF.');
-  return runTesseract(file, progress);
+  return runPaddleOcr(file, progress);
 }
 
-async function runTesseract(source: File | HTMLCanvasElement[], progress: (message: string) => void): Promise<string> {
-  progress('Đang tải bộ nhận dạng tiếng Việt trên thiết bị (lần đầu có thể cần mạng)…');
-  const { createWorker } = await import('tesseract.js');
-  const worker = await createWorker('vie', 1, {
-    workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@v6.0.1/dist/worker.min.js',
-    corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@v6.1.2',
-    logger: (event) => { if (event.status === 'recognizing text') progress(`Đang nhận dạng… ${Math.round((event.progress ?? 0) * 100)}%`); },
+async function runPaddleOcr(source: File | HTMLCanvasElement[], progress: (message: string) => void): Promise<string> {
+  progress('Đang khởi tạo PaddleOCR tiếng Việt. Lần đầu, trình duyệt sẽ tải các mô hình nhận dạng; kích thước tải xuống tùy mô hình/runtime và tài liệu SDK không công bố con số tổng cố định.');
+  const { PaddleOCR } = await import('@paddleocr/paddleocr-js');
+  const ocr = await PaddleOCR.create({
+    lang: 'vi',
+    ocrVersion: 'PP-OCRv6',
+    worker: true,
+    // Resolve from this lazy chunk so assets work when GitHub Pages is hosted below a path prefix.
+    ortOptions: { backend: 'auto', wasmPaths: new URL('./', import.meta.url).href, numThreads: 1, simd: true },
   });
   try {
-    let text = '';
-    await worker.setParameters({ tessedit_pageseg_mode: '3' as import('tesseract.js').PSM });
-    for (const item of Array.isArray(source) ? source : [source]) text += (await worker.recognize(await preprocess(item))).data.text + '\n';
-    return text;
-  } finally { await worker.terminate(); }
-}
-
-async function preprocess(source: File | HTMLCanvasElement): Promise<HTMLCanvasElement | File> {
-  const canvas = document.createElement('canvas');
-  let width: number, height: number;
-  if (source instanceof HTMLCanvasElement) { width = source.width; height = source.height; }
-  else {
-    let bitmap: ImageBitmap;
-    try { bitmap = await createImageBitmap(source); } catch { return source; }
-    width = bitmap.width; height = bitmap.height;
-    canvas.width = width; canvas.height = height;
-    const imageContext = canvas.getContext('2d', { willReadFrequently: true });
-    if (!imageContext) { bitmap.close(); return source; }
-    imageContext.drawImage(bitmap, 0, 0); bitmap.close();
-  }
-  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return source;
-  if (source instanceof HTMLCanvasElement) ctx.drawImage(source, 0, 0);
-  const image = ctx.getImageData(0, 0, width, height);
-  for (let i = 0; i < image.data.length; i += 4) {
-    const alpha = image.data[i + 3] / 255;
-    const gray = 0.299 * image.data[i] + 0.587 * image.data[i + 1] + 0.114 * image.data[i + 2];
-    const contrasted = Math.round(alpha * gray + (1 - alpha) * 255);
-    image.data[i] = image.data[i + 1] = image.data[i + 2] = contrasted; image.data[i + 3] = 255;
-  }
-  ctx.putImageData(image, 0, 0);
-  return canvas;
+    const images = Array.isArray(source) ? source : [source];
+    const texts: string[] = [];
+    for (let pageIndex = 0; pageIndex < images.length; pageIndex++) {
+      progress(`Đang nhận dạng trang ${pageIndex + 1}/${images.length}…`);
+      const [result] = await ocr.predict(images[pageIndex]);
+      const lines = [...result.items].sort((a, b) => {
+        const ay = Math.min(...a.poly.map((point) => point[1]));
+        const by = Math.min(...b.poly.map((point) => point[1]));
+        return ay - by || Math.min(...a.poly.map((point) => point[0])) - Math.min(...b.poly.map((point) => point[0]));
+      });
+      texts.push(lines.map((line) => line.text).join('\n'));
+    }
+    return texts.join('\n\n');
+  } finally { await ocr.dispose(); }
 }
