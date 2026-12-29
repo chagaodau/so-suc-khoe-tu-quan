@@ -720,7 +720,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
     setAutoFilled((current) => { const next = new Set(current); next.delete(name); return next; });
   }
   async function selectAttachment(file?: File) {
-    setAttachment(file ?? null); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null);
+    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: todayIso(), facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null);
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) { setOcrError('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.'); return; }
     setOcrStatus('Đang chuẩn bị OCR trên thiết bị…');
@@ -737,7 +737,7 @@ function DocumentsView({ data, onChange }: { data: AppData; onChange: (data: App
       }
       setFields((current) => ({ ...current, ...next, needsReview: true }));
       setAutoFilled(filled); setOcrSuggestedMember(parsed.memberId ?? ''); setOcrConfidence(parsed.confidence);
-      setOcrStatus(text.trim().length >= 20 ? 'Đã đọc xong. Hãy kiểm tra các trường được tự điền.' : 'Không tìm thấy đủ văn bản; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
+      setOcrStatus(text.trim().length >= 20 ? 'Đã đọc xong bằng PaddleOCR v2. Hãy kiểm tra các trường được tự điền.' : 'Không tìm thấy đủ văn bản; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
     } catch (caught) {
       setOcrError(caught instanceof Error ? caught.message : 'OCR không thành công. Bạn vẫn có thể nhập thủ công và lưu tệp.');
       setOcrStatus('OCR gặp lỗi; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
