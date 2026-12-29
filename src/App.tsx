@@ -15,9 +15,11 @@ import {
   makeBackup,
   restoreBackup,
   unlockVault,
+  unlockPayloadWithKey,
   updateVaultPayload,
 } from './lib/crypto';
-import { loadVaultEnvelope, saveVaultEnvelope } from './lib/storage';
+import { loadSyncMetadata, loadVaultEnvelope, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
+import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
 
@@ -85,6 +87,14 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [selectedMemberId, setSelectedMemberId] = useState('');
+  const [syncMeta, setSyncMeta] = useState<SyncMetadata | null>(null);
+  const [syncStatus, setSyncStatus] = useState('Chưa kết nối Google Drive');
+  const [syncError, setSyncError] = useState('');
+  const [remoteEnvelope, setRemoteEnvelope] = useState<VaultEnvelope | null>(null);
+  const [remotePointer, setRemotePointer] = useState<DrivePointer | undefined>();
+  const [remoteLocation, setRemoteLocation] = useState<{ folderId: string; pointerId?: string } | null>(null);
+  const syncTimer = useRef<number | undefined>(undefined);
+  const [driveRestore, setDriveRestore] = useState<VaultEnvelope | null>(null);
   const lockTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -97,9 +107,11 @@ export default function App() {
         setError('Không đọc được kho dữ liệu trên thiết bị này.');
         setMode('welcome');
       });
+    loadSyncMetadata().then(setSyncMeta).catch(() => undefined);
   }, []);
 
   const lock = useCallback(() => {
+    disconnectDrive();
     if (mode === 'sample') {
       setData(null);
       setMode(envelope ? 'unlock' : 'create');
@@ -133,7 +145,85 @@ export default function App() {
     const updated = await updateVaultPayload(envelope, dataKey, next);
     await saveVaultEnvelope(updated);
     setEnvelope(updated);
+    if (hasDriveToken()) {
+      setSyncStatus('Có thay đổi đang chờ đồng bộ');
+      window.clearTimeout(syncTimer.current);
+      syncTimer.current = window.setTimeout(() => { void syncDrive(updated); }, 1200);
+    }
   }, [dataKey, envelope, mode]);
+
+  async function connectGoogleDrive() {
+    setSyncError(''); setSyncStatus('Đang kết nối Google Drive…');
+    try {
+      await connectDrive();
+      const remote = await inspectDrive();
+      setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
+      setRemotePointer(remote.pointer); setRemoteEnvelope(remote.snapshot ?? null);
+      if (remote.snapshot && !envelope) {
+        setDriveRestore(remote.snapshot); setSyncStatus('Đã tìm thấy kho Drive. Nhập mật khẩu hoặc mã khôi phục để mở.'); return;
+      }
+      if (remote.snapshot && envelope && !syncMeta) {
+        setSyncStatus('Đã tìm thấy kho trên thiết bị và Drive. Hãy chọn rõ bản cần giữ.'); return;
+      }
+      if (!remote.snapshot && envelope) {
+        setSyncStatus('Drive chưa có kho. Chọn “Tải bản trên thiết bị lên” để bắt đầu.'); return;
+      }
+      setSyncStatus(remote.snapshot ? 'Đã kết nối Google Drive' : 'Drive sẵn sàng');
+    } catch (caught) { setSyncStatus('Kết nối thất bại'); setSyncError(caught instanceof Error ? caught.message : 'Không kết nối được Google Drive.'); }
+  }
+  async function syncDrive(local = envelope, force: 'local' | 'remote' | undefined = undefined) {
+    if (!local || !hasDriveToken()) return;
+    setSyncError(''); setSyncStatus('Đang đồng bộ…');
+    try {
+      const remote = await inspectDrive(); setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
+      const localText = JSON.stringify(local); const localHash = await hashText(localText);
+      if (!remote.snapshot) {
+        const pointer = await uploadSnapshot(local, remote.folderId, undefined, undefined);
+        const next = { folderId: remote.folderId, pointerId: '', revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
+        const info = await inspectDrive(); next.pointerId = info.pointerId ?? ''; setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); return;
+      }
+      if (!syncMeta) {
+        setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Hai kho đã tồn tại. Chọn bản cần giữ để tiếp tục.'); return;
+      }
+      const localChanged = localHash !== syncMeta.envelopeHash;
+      const remoteChanged = remote.pointer!.revision !== syncMeta.revision;
+      const decision = decideSync(localChanged, remoteChanged);
+      if (force === 'remote' || (decision === 'download' && force !== 'local')) {
+        if (!dataKey) { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Bản Drive mới hơn. Mở kho để chọn dùng bản Drive.'); return; }
+        try { await unlockPayloadWithKey(remote.snapshot, dataKey); } catch { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Bản Drive dùng khóa khác. Hãy đăng xuất và khôi phục bản Drive bằng mật khẩu.'); return; }
+      }
+      if (force === 'remote' || decision === 'download') {
+        const remoteData = await unlockPayloadWithKey(remote.snapshot, dataKey!);
+        setEnvelope(remote.snapshot); await saveVaultEnvelope(remote.snapshot); setData(remoteData);
+        const next = { folderId: remote.folderId, pointerId: remote.pointerId!, revision: remote.pointer!.revision, envelopeUpdatedAt: remote.snapshot.updatedAt, envelopeHash: await hashText(JSON.stringify(remote.snapshot)), lastSyncedAt: new Date().toISOString() };
+        setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã tải bản Drive về'); return;
+      }
+      if (decision === 'conflict' && force !== 'local') { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Xung đột: cả thiết bị và Drive đã thay đổi. Chọn phiên bản.'); return; }
+      if (decision === 'unchanged') { setSyncStatus('Đã đồng bộ'); return; }
+      const pointer = await uploadSnapshot(local, remote.folderId, remote.pointerId, remote.pointer);
+      const next = { folderId: remote.folderId, pointerId: remote.pointerId!, revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
+      setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); setRemoteEnvelope(null);
+    } catch (caught) { setSyncStatus('Chưa đồng bộ'); setSyncError(caught instanceof Error ? caught.message : 'Đồng bộ thất bại.'); }
+  }
+  async function chooseDriveVersion() {
+    if (!remoteEnvelope || !remotePointer || !remoteLocation) return;
+    setDriveRestore(remoteEnvelope); setSyncStatus('Nhập mật khẩu hoặc mã khôi phục của bản Drive để áp dụng.');
+  }
+  async function chooseLocalVersion() {
+    if (!envelope || !remoteLocation) return;
+    try {
+      const pointer = await uploadSnapshot(envelope, remoteLocation.folderId, remoteLocation.pointerId, remotePointer);
+      const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', revision: pointer.revision, envelopeUpdatedAt: envelope.updatedAt, envelopeHash: await hashText(JSON.stringify(envelope)), lastSyncedAt: new Date().toISOString() };
+      setSyncMeta(next); await saveSyncMetadata(next); setRemoteEnvelope(null); setSyncStatus('Bản trên thiết bị đã lưu thành phiên bản Drive mới.');
+    } catch (caught) { setSyncError(caught instanceof Error ? caught.message : 'Không lưu được phiên bản mới.'); }
+  }
+  async function handleDriveRestore(secret: string, method: 'password' | 'recovery') {
+    if (!driveRestore || !remoteLocation || !remotePointer) return;
+    const unlocked = await unlockVault(driveRestore, secret, method);
+    await saveVaultEnvelope(driveRestore); setEnvelope(driveRestore); setData(unlocked.data); setDataKey(unlocked.dataKey); setMode('app');
+    const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', revision: remotePointer.revision, envelopeUpdatedAt: driveRestore.updatedAt, envelopeHash: await hashText(JSON.stringify(driveRestore)), lastSyncedAt: new Date().toISOString() };
+    setSyncMeta(next); await saveSyncMetadata(next); setDriveRestore(null); setSyncStatus('Đã khôi phục và đồng bộ kho từ Drive');
+  }
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -217,8 +307,8 @@ export default function App() {
             <button className="primary" onClick={() => { setError(''); setMode(envelope ? 'unlock' : 'create'); }}>
               <strong>{envelope ? 'Mở kho trên thiết bị' : 'Tôi dùng lần đầu'}</strong><span>{envelope ? 'Mở kho hồ sơ đang lưu trên thiết bị này' : 'Tạo kho hồ sơ mã hóa mới'}</span>
             </button>
-            <button onClick={() => { setError(''); setMode('restore'); }}>
-              <strong>Tôi đã có kho hồ sơ</strong><span>Khôi phục từ file sao lưu mã hóa</span>
+            <button onClick={() => { setError(''); setSyncError(''); setMode('restore'); }}>
+              <strong>Tôi đã có kho hồ sơ</strong><span>Khôi phục từ file sao lưu hoặc Google Drive</span>
             </button>
           </div>
           <div className="divider"><span>hoặc</span></div>
@@ -292,7 +382,7 @@ export default function App() {
               <RestoreBox onRestore={handleRestore} />
             </>
           )}
-          {mode === 'restore' && <><h1>Khôi phục kho hồ sơ</h1><p>Chọn file sao lưu mã hóa và mở bằng mật khẩu chính hoặc mã khôi phục.</p><RestoreBox onRestore={handleRestore} initiallyOpen /></>}
+          {mode === 'restore' && <><h1>Khôi phục kho hồ sơ</h1><p>Chọn file sao lưu mã hóa hoặc kết nối Drive rồi mở bản mã hóa bằng mật khẩu chính hoặc mã khôi phục.</p><DriveRestoreBox onConnect={connectGoogleDrive} envelope={driveRestore ?? remoteEnvelope} error={syncError} onRestore={handleDriveRestore} status={syncStatus} /><RestoreBox onRestore={handleRestore} initiallyOpen /></>}
           <button className="back-button" onClick={() => { setError(''); setMode('welcome'); }}>Quay lại lựa chọn ban đầu</button>
         </section>
       </main>
@@ -348,6 +438,18 @@ export default function App() {
             onEnvelopeChange={setEnvelope}
             onRestore={handleRestore}
             onNotice={setNotice}
+            syncStatus={syncStatus}
+            syncError={syncError}
+            syncMeta={syncMeta}
+            hasToken={hasDriveToken()}
+            onConnect={connectGoogleDrive}
+            onSync={() => syncDrive()}
+            onDisconnect={async () => { disconnectDrive(); setRemoteEnvelope(null); setSyncStatus('Google Drive đã ngắt kết nối'); await saveSyncMetadata(null); setSyncMeta(null); }}
+            onUseRemote={chooseDriveVersion}
+            onKeepLocal={chooseLocalVersion}
+            conflict={Boolean(remoteEnvelope)}
+            driveRestore={driveRestore}
+            onDriveRestore={handleDriveRestore}
           />
         )}
       </main>
@@ -367,6 +469,7 @@ export default function App() {
       </nav>
     </div>
   );
+
 }
 
 function RestoreBox({ onRestore, initiallyOpen = false }: { onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>; initiallyOpen?: boolean }) {
@@ -396,6 +499,12 @@ function RestoreBox({ onRestore, initiallyOpen = false }: { onRestore: (file: Fi
       </form>
     </details>
   );
+}
+
+function DriveRestoreBox({ onConnect, envelope, error, status, onRestore }: { onConnect: () => Promise<void>; envelope: VaultEnvelope | null; error: string; status: string; onRestore: (secret: string, method: 'password' | 'recovery') => Promise<void> }) {
+  const [secret, setSecret] = useState(''); const [method, setMethod] = useState<'password' | 'recovery'>('password'); const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false);
+  async function submit(event: FormEvent) { event.preventDefault(); setBusy(true); setMessage(''); try { await onRestore(secret, method); } catch { setMessage('Không mở được kho Drive. Hãy kiểm tra mật khẩu hoặc mã khôi phục.'); } finally { setBusy(false); } }
+  return <section className="restore-box"><h2>Khôi phục từ Google Drive</h2><p>{status}</p>{!envelope ? <button type="button" onClick={() => void onConnect()}>Kết nối Google Drive</button> : <form className="form-stack" onSubmit={submit}><label>Cách mở khóa<select value={method} onChange={(e) => setMethod(e.target.value as 'password' | 'recovery')}><option value="password">Mật khẩu chính</option><option value="recovery">Mã khôi phục</option></select></label><label>Mật khẩu hoặc mã khôi phục<input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} required /></label>{message && <p className="error">{message}</p>}<button className="primary" disabled={busy}>{busy ? 'Đang mở kho…' : 'Mở và lưu kho trên thiết bị'}</button></form>}{error && <p className="error">{error}</p>}</section>;
 }
 
 function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments }: {
@@ -716,7 +825,7 @@ function AiView({ data }: { data: AppData }) {
   );
 }
 
-function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice }: {
+function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice, syncStatus, syncError, syncMeta, hasToken, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore }: {
   data: AppData;
   isSample: boolean;
   envelope: VaultEnvelope | null;
@@ -725,6 +834,10 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   onEnvelopeChange: (envelope: VaultEnvelope) => void;
   onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>;
   onNotice: (notice: string) => void;
+  syncStatus: string; syncError: string; syncMeta: SyncMetadata | null; hasToken: boolean;
+  onConnect: () => Promise<void>; onSync: () => Promise<void>; onDisconnect: () => Promise<void>;
+  onUseRemote: () => Promise<void>; onKeepLocal: () => Promise<void>; conflict: boolean;
+  driveRestore: VaultEnvelope | null; onDriveRestore: (secret: string, method: 'password' | 'recovery') => Promise<void>;
 }) {
   const [message, setMessage] = useState('');
   async function updateSettings(patch: Partial<AppData['settings']>) {
@@ -788,10 +901,12 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
       <SettingsGroup title="Sao lưu & dữ liệu">
         <div className="storage-options">
           <label><input type="radio" name="storage" checked={data.settings.storageProvider === 'local'} onChange={() => updateSettings({ storageProvider: 'local' })} /> Trên thiết bị này <small>Đang dùng IndexedDB mã hóa</small></label>
-          <label className="disabled-option"><input type="radio" disabled /> Google Drive <small>Chưa nối đồng bộ</small></label>
+          <label className={!hasToken ? 'disabled-option' : ''}><input type="radio" name="storage" disabled={!hasToken} checked={data.settings.storageProvider === 'google-drive'} onChange={() => updateSettings({ storageProvider: 'google-drive' })} /> Google Drive <small>{hasToken ? 'Đã kết nối trong phiên này' : 'Kết nối bên dưới để bật'}</small></label>
           <label className="disabled-option"><input type="radio" disabled /> OneDrive <small>Chưa nối đồng bộ</small></label>
         </div>
-        <p>Bạn vẫn có thể xuất file sao lưu mã hóa rồi tự cất lên Google Drive, OneDrive hoặc USB.</p>
+        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>V1 tải snapshot mã hóa hiện tại, gồm cả chứng từ đính kèm đã mã hóa trong payload.</small></div>
+        {conflict && driveRestore && <DriveRestoreBox onConnect={onConnect} envelope={driveRestore} error={syncError} status="Nhập thông tin mở khóa của bản Drive để lưu bản đó trên thiết bị." onRestore={onDriveRestore} />}
+        <p>Bạn cũng có thể xuất file sao lưu mã hóa để tự cất riêng.</p>
         <button className="primary" disabled={isSample || !envelope} onClick={exportBackup}>Xuất sao lưu mã hóa</button>
         {!isSample && <RestoreBox onRestore={onRestore} />}
       </SettingsGroup>
@@ -803,7 +918,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
       <SettingsGroup title="Thông tin">
         <p><strong>Sổ Sức Khỏe Tự Quản 0.1.0</strong></p>
         <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
-        <p>Google Drive/OneDrive, OCR và AI thật chưa nối ở bản đầu.</p>
+        <p>Google Drive dùng thư mục nhìn thấy được và chỉ lưu snapshot mã hóa. OneDrive chưa kết nối.</p>
       </SettingsGroup>
     </section>
   );

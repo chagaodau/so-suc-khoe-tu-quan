@@ -124,6 +124,10 @@ export async function unlockVault(
   return { data, dataKey };
 }
 
+export async function unlockPayloadWithKey(envelope: VaultEnvelope, dataKey: CryptoKey): Promise<AppData> {
+  return decryptPayload(dataKey, envelope.payload);
+}
+
 export async function updateVaultPayload(
   envelope: VaultEnvelope,
   dataKey: CryptoKey,

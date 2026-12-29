@@ -111,6 +111,12 @@ Mỗi snapshot ghi phiên bản cha. Khi tải lên, ứng dụng kiểm tra `va
 5. Cung cấp Client ID công khai để đưa vào ứng dụng. Không gửi client secret qua chat và không đưa secret vào mã nguồn.
 6. Trước khi mở cho công chúng: hoàn thiện trang giới thiệu, chính sách riêng tư, điều khoản và quy trình xác minh thương hiệu/quyền theo yêu cầu hiện hành của Google.
 
+## Phạm vi bản v1
+
+Bản v1 đồng bộ snapshot `VaultEnvelope` đã mã hóa vào thư mục Drive nhìn thấy được. Chứng từ đính kèm hiện vẫn nằm trong payload mã hóa của kho; ứng dụng chưa tải blob đính kèm riêng hoặc tối ưu tải lại từng tệp. `vault.json` chỉ là con trỏ kỹ thuật và snapshot dùng mã file ngẫu nhiên. Token OAuth chỉ nằm trong bộ nhớ phiên và bị xóa khi khóa ứng dụng/ngắt kết nối. Mở khóa vẫn cần mật khẩu chính hoặc mã khôi phục.
+
+Khi cả hai phía đã tồn tại ở lần nối đầu, ứng dụng yêu cầu chọn rõ bản Drive hoặc bản trên thiết bị. Nếu hai phía cùng sửa sau lần đồng bộ trước, ứng dụng giữ nguyên snapshot Drive và yêu cầu lựa chọn; “giữ bản trên thiết bị” tạo snapshot phiên bản mới thay vì sửa đè snapshot cũ. Google Identity Services, origin OAuth, API Drive và trạng thái consent screen vẫn cần được kiểm tra thủ công trên Google Cloud và trình duyệt thật.
+
 ## Thứ tự triển khai đề xuất
 
 1. Tách chứng từ đính kèm khỏi payload chính thành blob mã hóa riêng, vẫn tương thích kho cũ.
