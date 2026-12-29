@@ -56,14 +56,14 @@ function loadGIS(): Promise<void> {
     script.onload = () => resolve(); script.onerror = () => reject(new Error('Không tải được Google Identity Services.')); document.head.append(script);
   });
 }
-export async function connectDrive(): Promise<void> {
+export async function connectDrive(prompt = ''): Promise<void> {
   await loadGIS();
   if (!window.google?.accounts?.oauth2) throw new Error('Google Identity Services chưa sẵn sàng.');
   tokenClient = window.google.accounts.oauth2.initTokenClient({ client_id: CLIENT_ID, scope: SCOPE, callback: (response: { access_token?: string; expires_in?: number; error?: string }) => {
     if (response.error || !response.access_token) { tokenReject?.(new Error('Google không cấp quyền truy cập Drive.')); return; }
     token = { value: response.access_token, expires: Date.now() + (response.expires_in ?? 3600) * 1000 }; tokenResolve?.(token.value); tokenResolve = null; tokenReject = null;
   } });
-  await new Promise<void>((resolve, reject) => { tokenResolve = () => resolve(); tokenReject = reject; tokenClient!.requestAccessToken({ prompt: 'consent' }); });
+  await new Promise<void>((resolve, reject) => { tokenResolve = () => resolve(); tokenReject = reject; tokenClient!.requestAccessToken({ prompt }); });
 }
 export function disconnectDrive() { const old = token?.value; token = null; tokenClient = null; tokenResolve = null; tokenReject = null; if (old) window.google?.accounts?.oauth2?.revoke(old, () => undefined); }
 export function hasDriveToken() { return Boolean(token && token.expires > Date.now() + 30000); }

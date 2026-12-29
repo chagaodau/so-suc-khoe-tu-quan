@@ -142,6 +142,13 @@ export default function App() {
     };
   }, [lock, mode]);
 
+  useEffect(() => {
+    if (mode !== 'app' || !data || data.settings.storageProvider !== 'google-drive' || hasDriveToken()) return;
+    let cancelled = false;
+    void connectDrive('none').then(() => { if (!cancelled) setSyncStatus('Đã tự kết nối lại Google Drive'); }).catch(() => { if (!cancelled) setSyncStatus('Cần kết nối lại Google Drive'); });
+    return () => { cancelled = true; };
+  }, [mode, data?.settings.storageProvider]);
+
   const persistData = useCallback(async (next: AppData) => {
     setData(next);
     if (mode !== 'app' || !envelope || !dataKey) return;
