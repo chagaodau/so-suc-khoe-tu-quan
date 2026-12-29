@@ -2,7 +2,7 @@ import type { VaultEnvelope } from '../types';
 
 export const DRIVE_FOLDER_NAME = 'Sổ Sức Khỏe Tự Quản';
 const CLIENT_ID = '884167849252-m3fcgrtsu06h0cuhunnss020bveq705u.apps.googleusercontent.com';
-const SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const SCOPE = 'https://www.googleapis.com/auth/drive.file openid email';
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
 
@@ -43,7 +43,7 @@ export async function hashText(text: string): Promise<string> {
 }
 
 let token: { value: string; expires: number } | null = null;
-let tokenClient: { requestAccessToken: (options?: { prompt?: string }) => void } | null = null;
+let tokenClient: { requestAccessToken: (options?: { prompt?: string; hint?: string }) => void } | null = null;
 let tokenResolve: ((value: string) => void) | null = null;
 let tokenReject: ((reason: Error) => void) | null = null;
 declare global { interface Window { google?: { accounts?: { oauth2?: { initTokenClient: (config: object) => typeof tokenClient; revoke: (token: string, callback: () => void) => void } } } } }
@@ -56,14 +56,21 @@ function loadGIS(): Promise<void> {
     script.onload = () => resolve(); script.onerror = () => reject(new Error('Không tải được Google Identity Services.')); document.head.append(script);
   });
 }
-export async function connectDrive(prompt = ''): Promise<void> {
+export async function connectDrive(options: { prompt?: string; loginHint?: string; includeIdentityScopes?: boolean } = {}): Promise<string> {
   await loadGIS();
   if (!window.google?.accounts?.oauth2) throw new Error('Google Identity Services chưa sẵn sàng.');
-  tokenClient = window.google.accounts.oauth2.initTokenClient({ client_id: CLIENT_ID, scope: SCOPE, callback: (response: { access_token?: string; expires_in?: number; error?: string }) => {
+  const scope = options.includeIdentityScopes === false ? 'https://www.googleapis.com/auth/drive.file' : SCOPE;
+  tokenClient = window.google.accounts.oauth2.initTokenClient({ client_id: CLIENT_ID, scope, callback: (response: { access_token?: string; expires_in?: number; error?: string }) => {
     if (response.error || !response.access_token) { tokenReject?.(new Error('Google không cấp quyền truy cập Drive.')); return; }
     token = { value: response.access_token, expires: Date.now() + (response.expires_in ?? 3600) * 1000 }; tokenResolve?.(token.value); tokenResolve = null; tokenReject = null;
   } });
-  await new Promise<void>((resolve, reject) => { tokenResolve = () => resolve(); tokenReject = reject; tokenClient!.requestAccessToken({ prompt }); });
+  await new Promise<void>((resolve, reject) => { tokenResolve = () => resolve(); tokenReject = reject; tokenClient!.requestAccessToken({ prompt: options.prompt ?? '', hint: options.loginHint }); });
+  if (options.includeIdentityScopes === false && options.loginHint) return options.loginHint;
+  const response = await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: `Bearer ${await authToken()}` } });
+  if (!response.ok) throw new Error('Không đọc được email tài khoản Google đã kết nối.');
+  const profile = await response.json() as { email?: string };
+  if (!profile.email) throw new Error('Google không trả về email tài khoản.');
+  return profile.email;
 }
 export function disconnectDrive() { const old = token?.value; token = null; tokenClient = null; tokenResolve = null; tokenReject = null; if (old) window.google?.accounts?.oauth2?.revoke(old, () => undefined); }
 export function hasDriveToken() { return Boolean(token && token.expires > Date.now() + 30000); }

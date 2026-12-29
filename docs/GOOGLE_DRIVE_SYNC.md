@@ -31,9 +31,9 @@ Không dùng thư mục ẩn `appDataFolder` làm phương án chính. Thư mụ
 
 - Dùng Google Identity Services trong trình duyệt/PWA, OAuth client loại Web application.
 - Client ID là thông tin công khai, được đưa vào mã nguồn; không có client secret trong ứng dụng web.
-- Chỉ xin scope `https://www.googleapis.com/auth/drive.file`.
+- Xin scope `https://www.googleapis.com/auth/drive.file`; `openid email` chỉ được xin để đọc email sau khi người dùng kết nối Drive, nhớ tài khoản đó làm gợi ý cục bộ và thử kết nối lại im lặng. Email nằm trong metadata đồng bộ IndexedDB, ngoài vault mã hóa. Có thể cần cấp lại consent một lần để bổ sung scope.
 - Access token chỉ giữ trong bộ nhớ phiên làm việc, không lưu lâu dài trong kho hồ sơ.
-- Token hết hạn thì xin lại. Không dựng máy chủ chỉ để giữ refresh token.
+- Token hết hạn thì thử xin lại im lặng với email đã nhớ (`login_hint`, `prompt: 'none'`). Nếu Google từ chối, người dùng tự bấm kết nối để hiện luồng Google; không tự mở account chooser và không lặp thử. Không dựng máy chủ chỉ để giữ refresh token. Ngắt kết nối xóa email gợi ý cùng metadata đồng bộ.
 - Tài khoản Google Drive là danh tính nơi lưu; không tạo tài khoản trung tâm, không OTP điện thoại/email.
 - Đăng nhập Google không thay mật khẩu chính. Tải được file mã hóa vẫn phải có mật khẩu chính hoặc mã khôi phục mới mở được.
 

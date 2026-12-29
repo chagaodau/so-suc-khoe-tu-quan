@@ -18,7 +18,7 @@ import {
   unlockPayloadWithKey,
   updateVaultPayload,
 } from './lib/crypto';
-import { loadSyncMetadata, loadVaultEnvelope, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
+import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
 import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
@@ -92,6 +92,7 @@ export default function App() {
   const [selectedMemberId, setSelectedMemberId] = useState('');
   const [selectedDocumentId, setSelectedDocumentId] = useState('');
   const [syncMeta, setSyncMeta] = useState<SyncMetadata | null>(null);
+  const [googleAccountHint, setGoogleAccountHint] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState('Chưa kết nối Google Drive');
   const [syncError, setSyncError] = useState('');
   const [driveTokenVersion, setDriveTokenVersion] = useState(0);
@@ -114,6 +115,7 @@ export default function App() {
         setMode('welcome');
       });
     loadSyncMetadata().then(setSyncMeta).catch(() => undefined);
+    loadGoogleAccountHint().then(setGoogleAccountHint).catch(() => undefined);
   }, []);
 
   const lock = useCallback(() => {
@@ -147,15 +149,15 @@ export default function App() {
 
   useEffect(() => {
     if (mode !== 'app' || view !== 'settings' || !data || attemptedAutoReconnect.current ||
-        (data.settings.storageProvider !== 'google-drive' && !syncMeta) || hasDriveToken()) return;
+        (!googleAccountHint || (data.settings.storageProvider !== 'google-drive' && !syncMeta)) || hasDriveToken()) return;
     attemptedAutoReconnect.current = true;
     let cancelled = false;
     setSyncStatus('Đã thử khôi phục phiên Google Drive…');
-    void connectDrive('').then(() => {
+    void connectDrive({ prompt: 'none', loginHint: googleAccountHint, includeIdentityScopes: false }).then(() => {
       if (!cancelled) { setDriveTokenVersion((version) => version + 1); setSyncStatus('Đã tự kết nối lại Google Drive'); }
-    }).catch(() => { if (!cancelled) setSyncStatus('Cần kết nối lại Google Drive'); });
+    }).catch(() => { if (!cancelled) setSyncStatus('Không thể tự kết nối. Hãy chọn Kết nối Google Drive để tiếp tục.'); });
     return () => { cancelled = true; };
-  }, [mode, view, data?.settings.storageProvider, syncMeta]);
+  }, [mode, view, data?.settings.storageProvider, syncMeta, googleAccountHint]);
 
   const persistData = useCallback(async (next: AppData) => {
     setData(next);
@@ -173,7 +175,9 @@ export default function App() {
   async function connectGoogleDrive() {
     setSyncError(''); setSyncStatus('Đang kết nối Google Drive…');
     try {
-      await connectDrive();
+      const email = await connectDrive({ prompt: '', loginHint: googleAccountHint ?? undefined, includeIdentityScopes: true });
+      setGoogleAccountHint(email);
+      await saveGoogleAccountHint(email);
       setDriveTokenVersion((version) => version + 1);
       const remote = await inspectDrive();
       setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
@@ -263,7 +267,8 @@ export default function App() {
     setBusy(true);
     try {
       const recoveryCode = generateRecoveryCode();
-      const initial = createInitialData(role);
+      const ownerName = String(form.get('ownerName') ?? '').trim();
+      const initial = createInitialData(role, ownerName);
       const created = await createVault(initial, password, recoveryCode);
       await saveVaultEnvelope(created.envelope);
       setEnvelope(created.envelope);
@@ -361,6 +366,7 @@ export default function App() {
                 <label>Bạn là ai trong gia đình?
                   <select name="role" defaultValue="Cha">{ROLES.map((role) => <option key={role}>{role}</option>)}</select>
                 </label>
+                <label>Họ tên của bạn<input name="ownerName" autoComplete="name" required /></label>
                 {error && <p className="error" role="alert">{error}</p>}
                 <button className="primary" disabled={busy}>{busy ? 'Đang tạo kho…' : 'Tạo kho mã hóa'}</button>
               </form>
@@ -472,7 +478,7 @@ export default function App() {
             tokenVersion={driveTokenVersion}
             onConnect={connectGoogleDrive}
             onSync={() => syncDrive()}
-            onDisconnect={async () => { disconnectDrive(); setDriveTokenVersion((version) => version + 1); setRemoteEnvelope(null); setSyncStatus('Google Drive đã ngắt kết nối'); await saveSyncMetadata(null); setSyncMeta(null); }}
+            onDisconnect={async () => { disconnectDrive(); setDriveTokenVersion((version) => version + 1); setRemoteEnvelope(null); setSyncStatus('Google Drive đã ngắt kết nối'); await saveSyncMetadata(null); await saveGoogleAccountHint(null); setSyncMeta(null); setGoogleAccountHint(null); }}
             onUseRemote={chooseDriveVersion}
             onKeepLocal={chooseLocalVersion}
             conflict={Boolean(remoteEnvelope)}
@@ -546,6 +552,7 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpen
   return (
     <section className="page">
       <DateBar />
+      {data.members.some((member) => member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi') && <div className="warning"><strong>Hãy cập nhật họ tên chủ tài khoản.</strong><p>Tên chủ tài khoản đang ở giá trị mặc định “Tôi”. Mở Thành viên để nhập họ tên thật.</p><button onClick={onOpenMembers}>Cập nhật họ tên</button></div>}
       {data.settings.showFamilyPhoto && (
         <div className="family-photo">
           {data.settings.familyPhotoDataUrl
@@ -566,7 +573,7 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpen
         {data.members.map((member) => (
           <article key={member.id} className="member-mini">
             <Avatar member={member} large />
-            <strong>{member.name}</strong><span>{member.role}</span>
+            <strong>{member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi' ? member.role : member.name}</strong><span>{member.role}</span>
           </article>
         ))}
       </div>
@@ -585,11 +592,11 @@ function DocumentCard({ doc, member, onOpen }: { doc: HealthDocument; member?: M
   return (
     <button type="button" className="card document-row" onClick={onOpen} aria-label={`Mở ${doc.type}`}>
       <strong className="document-type">{doc.type}</strong>
-      <span>{member?.name ?? 'Chưa phân loại'}</span>
+      <span>{member ? member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi' ? member.role : member.name : 'Chưa phân loại'}</span>
       <span>{formatDate(doc.date)}</span>
       <span className="document-facility" title={doc.facility}>{doc.facility || 'Chưa có cơ sở'}</span>
-      <span className={doc.needsReview ? 'review-badge' : 'document-status'}>{status}</span>
-      <span className="document-chevron" aria-hidden="true">›</span>
+      <span className={doc.needsReview ? 'review-badge' : 'document-status'}>{doc.needsReview ? 'Cần xem lại' : status}</span>
+      <span className="document-chevron">Chi Tiết</span>
     </button>
   );
 }
@@ -639,13 +646,15 @@ function MembersView({ data, selected, onSelect, onChange }: {
   }
 
   const formMember = editing;
+  const needsOwnerName = data.members.some((member) => member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi');
   return (
     <section className="page">
       <div className="page-title"><div><p className="eyebrow">Gia đình</p><h1>Thành viên</h1></div><button className="primary" onClick={() => { setAdding(true); setEditing(null); }}>Thêm thành viên</button></div>
+      {needsOwnerName && <div className="warning"><strong>Hãy cập nhật họ tên chủ tài khoản.</strong><p>Hồ sơ hiện đang dùng tên mặc định “Tôi”. Chọn chủ tài khoản bên dưới, nhấn “Sửa thông tin” và nhập họ tên để danh sách hồ sơ hiển thị chính xác.</p></div>}
       <div className="member-list">
         {data.members.map((member) => (
           <button key={member.id} className={`member-row ${selected?.id === member.id ? 'selected' : ''}`} onClick={() => onSelect(member.id)}>
-            <Avatar member={member} /><span><strong>{member.name}</strong><small>{member.role}{member.dateOfBirth ? ` · ${formatDate(member.dateOfBirth)}` : ''}</small></span>
+            <Avatar member={member} /><span><strong>{member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi' ? member.role : member.name}</strong><small>{member.role}{member.dateOfBirth ? ` · ${formatDate(member.dateOfBirth)}` : ''}</small></span>
           </button>
         ))}
       </div>
@@ -663,7 +672,7 @@ function MembersView({ data, selected, onSelect, onChange }: {
         <article className="card member-detail">
           <div className="member-detail-head">
             <Avatar member={selected} large />
-            <div><h2>{selected.name}</h2><p>{selected.role}{selected.isOwner ? ' · Chủ tài khoản' : ''}</p><p>{selected.dateOfBirth ? `Sinh ngày ${formatDate(selected.dateOfBirth)}` : 'Chưa nhập ngày sinh'}</p></div>
+            <div><h2>{selected.isOwner && selected.name.trim().toLocaleLowerCase('vi') === 'tôi' ? selected.role : selected.name}</h2><p>{selected.role}{selected.isOwner ? ' · Chủ tài khoản' : ''}</p><p>{selected.dateOfBirth ? `Sinh ngày ${formatDate(selected.dateOfBirth)}` : 'Chưa nhập ngày sinh'}</p></div>
           </div>
           <div className="button-row">
             <button onClick={() => { setEditing(selected); setAdding(false); }}>Sửa thông tin</button>
@@ -1017,7 +1026,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
           <label className={!hasToken ? 'disabled-option' : ''}><input type="radio" name="storage" disabled={!hasToken} checked={data.settings.storageProvider === 'google-drive'} onChange={() => updateSettings({ storageProvider: 'google-drive' })} /> Google Drive <small>{hasToken ? 'Đã kết nối trong phiên này' : 'Kết nối bên dưới để bật'}</small></label>
           <label className="disabled-option"><input type="radio" disabled /> OneDrive <small>Chưa nối đồng bộ</small></label>
         </div>
-        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong><small>{pendingAttachments(data).length} chứng từ đang ở thiết bị/chờ tải lên</small>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>Snapshot chứa tham chiếu mã hóa; chứng từ được tải lên thành tệp mã hóa riêng trong attachments/.</small></div>
+        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong><small>{pendingAttachments(data).length} chứng từ đang ở thiết bị/chờ tải lên</small>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>Snapshot chứa tham chiếu mã hóa; chứng từ được tải lên thành tệp mã hóa riêng trong attachments/.</small><small>Email tài khoản Google được lưu riêng trong metadata đồng bộ trên thiết bị để gợi ý kết nối im lặng, ngoài kho mã hóa.</small></div>
         {conflict && driveRestore && <DriveRestoreBox onConnect={onConnect} envelope={driveRestore} error={syncError} status="Nhập thông tin mở khóa của bản Drive để lưu bản đó trên thiết bị." onRestore={onDriveRestore} />}
         <p>File sao lưu chỉ chứa vault mã hóa. Sau khi chứng từ được chuyển thành blob riêng, hãy giữ Drive khả dụng để khôi phục và tải lại các chứng từ đó; bản sao lưu này không chứa blob riêng.</p>
         <button className="primary" disabled={isSample || !envelope} onClick={exportBackup}>Xuất sao lưu mã hóa</button>

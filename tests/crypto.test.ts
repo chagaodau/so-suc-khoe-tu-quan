@@ -15,7 +15,7 @@ import { createInitialData } from '../src/lib/sample';
 
 describe('vault encryption', () => {
   it('encrypts attachments independently with distinct IVs and verifies their checksum', async () => {
-    const { dataKey } = await createVault(createInitialData('Cha'), 'mat-khau-dung-123', generateRecoveryCode());
+    const { dataKey } = await createVault(createInitialData('Cha', 'Nguyễn An'), 'mat-khau-dung-123', generateRecoveryCode());
     const input = new TextEncoder().encode('attachment bytes');
     const first = await encryptAttachment(dataKey, input);
     const second = await encryptAttachment(dataKey, input);
@@ -25,7 +25,8 @@ describe('vault encryption', () => {
     await expect(decryptAttachment(dataKey, first.iv, first.ciphertext, '0'.repeat(64))).rejects.toThrow();
   });
   it('creates, unlocks, rejects a wrong password, and unlocks by recovery code', async () => {
-    const data = createInitialData('Cha');
+    const data = createInitialData('Cha', 'Nguyễn An');
+    expect(data.members[0]).toMatchObject({ name: 'Nguyễn An', role: 'Cha', isOwner: true });
     const recovery = generateRecoveryCode();
     const { envelope, dataKey } = await createVault(data, 'mat-khau-dung-123', recovery);
 
@@ -48,7 +49,7 @@ describe('vault encryption', () => {
 
   it('round-trips an encrypted backup file', async () => {
     const recovery = generateRecoveryCode();
-    const { envelope } = await createVault(createInitialData('Mẹ'), 'mat-khau-sao-luu', recovery);
+    const { envelope } = await createVault(createInitialData('Mẹ', 'Trần An'), 'mat-khau-sao-luu', recovery);
     const parsed = parseBackup(JSON.stringify(makeBackup(envelope)));
     await expect(unlockVault(parsed, 'mat-khau-sao-luu', 'password')).resolves.toMatchObject({
       data: { members: [{ role: 'Mẹ' }] },
@@ -58,7 +59,7 @@ describe('vault encryption', () => {
 
   it('only replaces the local vault after a backup has been decrypted successfully', async () => {
     const recovery = generateRecoveryCode();
-    const { envelope } = await createVault(createInitialData('Mẹ'), 'mat-khau-sao-luu', recovery);
+    const { envelope } = await createVault(createInitialData('Mẹ', 'Trần An'), 'mat-khau-sao-luu', recovery);
     const text = JSON.stringify(makeBackup(envelope));
     const persist = vi.fn(async () => undefined);
 

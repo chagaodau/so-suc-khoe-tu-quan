@@ -9,13 +9,13 @@ export function emptyGrowth() {
   return { enabled: false, frequencyMonths: 3 as const, measurements: [] };
 }
 
-export function createInitialData(ownerRole: Role): AppData {
+export function createInitialData(ownerRole: Role, ownerName: string): AppData {
   return {
     version: 1,
     createdAt: new Date().toISOString(),
     members: [{
       id: makeId(),
-      name: 'Tôi',
+      name: ownerName.trim(),
       role: ownerRole,
       dateOfBirth: '',
       isOwner: true,

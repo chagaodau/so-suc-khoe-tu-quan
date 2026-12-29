@@ -5,6 +5,7 @@ const DB_NAME = 'so-suc-khoe-tu-quan';
 const STORE_NAME = 'vault';
 const VAULT_KEY = 'primary';
 const SYNC_STORE = 'sync-metadata';
+const GOOGLE_ACCOUNT_KEY = 'google-account';
 const ATTACHMENT_STORE = 'attachments';
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -44,6 +45,23 @@ export async function saveSyncMetadata(value: SyncMetadata | null): Promise<void
   return new Promise((resolve, reject) => {
     const tx = db.transaction(SYNC_STORE, 'readwrite');
     if (value) tx.objectStore(SYNC_STORE).put(value, 'google-drive'); else tx.objectStore(SYNC_STORE).delete('google-drive');
+    tx.oncomplete = () => { db.close(); resolve(); }; tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}
+
+export async function loadGoogleAccountHint(): Promise<string | null> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SYNC_STORE, 'readonly'); const req = tx.objectStore(SYNC_STORE).get(GOOGLE_ACCOUNT_KEY);
+    req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+    req.onerror = () => reject(req.error); tx.oncomplete = () => db.close();
+  });
+}
+export async function saveGoogleAccountHint(email: string | null): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SYNC_STORE, 'readwrite');
+    if (email) tx.objectStore(SYNC_STORE).put(email, GOOGLE_ACCOUNT_KEY); else tx.objectStore(SYNC_STORE).delete(GOOGLE_ACCOUNT_KEY);
     tx.oncomplete = () => { db.close(); resolve(); }; tx.onerror = () => { db.close(); reject(tx.error); };
   });
 }
