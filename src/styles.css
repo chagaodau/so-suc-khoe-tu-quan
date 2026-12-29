@@ -33,6 +33,11 @@ h3 { margin: 0 0 .25rem; }
 .auth-card { width: min(100%, 560px); background: rgb(255 255 255 / .97); border-radius: 32px; padding: clamp(1.4rem, 5vw, 2.6rem); box-shadow: 0 30px 80px rgb(0 0 0 / .28); }
 .brand-mark { width: 58px; height: 58px; display: grid; place-items: center; border-radius: 20px; background: #ffdfc2; color: #0369a1; font-size: 2rem; margin-bottom: 1rem; }
 .form-stack { display: grid; gap: 1rem; }
+.welcome-choices { display: grid; gap: .8rem; margin-top: 1.4rem; }
+.welcome-choices button { display: grid; gap: .25rem; text-align: left; border-radius: 20px; padding: 1rem 1.1rem; }
+.welcome-choices button span { font-size: .9rem; font-weight: 500; opacity: .85; }
+.welcome-choices button.primary { color: #fff; }
+.back-button { width: 100%; margin-top: 1rem; border: 0; background: transparent; color: #628096; }
 .warning, .error, .info-box { border-radius: 16px; padding: .9rem 1rem; }
 .warning { background: #fff3e0; color: #8a3b00; }
 .error { background: #fff0ef; color: #b42318; font-weight: 700; }

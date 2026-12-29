@@ -165,3 +165,16 @@ export function parseBackup(text: string): VaultEnvelope {
   }
   return vault as VaultEnvelope;
 }
+
+/** Decrypt first, then persist the restored envelope so a bad secret cannot replace a local vault. */
+export async function restoreBackup(
+  text: string,
+  secret: string,
+  method: 'password' | 'recovery',
+  persist: (envelope: VaultEnvelope) => Promise<void>,
+): Promise<{ envelope: VaultEnvelope; data: AppData; dataKey: CryptoKey }> {
+  const envelope = parseBackup(text);
+  const unlocked = await unlockVault(envelope, secret, method);
+  await persist(envelope);
+  return { envelope, ...unlocked };
+}

@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   changeVaultPassword,
   createVault,
   generateRecoveryCode,
   makeBackup,
   parseBackup,
+  restoreBackup,
   unlockVault,
   updateVaultPayload,
 } from '../src/lib/crypto';
@@ -41,5 +42,22 @@ describe('vault encryption', () => {
       data: { members: [{ role: 'Mẹ' }] },
     });
     expect(() => parseBackup('{"format":"khac"}')).toThrow();
+  });
+
+  it('only replaces the local vault after a backup has been decrypted successfully', async () => {
+    const recovery = generateRecoveryCode();
+    const { envelope } = await createVault(createInitialData('Mẹ'), 'mat-khau-sao-luu', recovery);
+    const text = JSON.stringify(makeBackup(envelope));
+    const persist = vi.fn(async () => undefined);
+
+    await expect(restoreBackup(text, 'sai-mat-khau', 'password', persist)).rejects.toThrow();
+    expect(persist).not.toHaveBeenCalled();
+
+    await expect(restoreBackup(text, recovery.toLowerCase(), 'recovery', persist)).resolves.toMatchObject({
+      envelope,
+      data: { members: [{ role: 'Mẹ' }] },
+    });
+    expect(persist).toHaveBeenCalledOnce();
+    expect(persist).toHaveBeenCalledWith(envelope);
   });
 });

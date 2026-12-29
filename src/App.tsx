@@ -13,7 +13,7 @@ import {
   createVault,
   generateRecoveryCode,
   makeBackup,
-  parseBackup,
+  restoreBackup,
   unlockVault,
   updateVaultPayload,
 } from './lib/crypto';
@@ -22,7 +22,7 @@ import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/
 import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
 
 type View = 'dashboard' | 'members' | 'documents' | 'reminders' | 'ai' | 'settings';
-type SessionMode = 'loading' | 'create' | 'recovery' | 'unlock' | 'app' | 'sample';
+type SessionMode = 'loading' | 'welcome' | 'create' | 'recoveryCode' | 'restore' | 'unlock' | 'app' | 'sample';
 
 const AUTO_LOCK_MS = 5 * 60 * 1000;
 
@@ -91,11 +91,11 @@ export default function App() {
     loadVaultEnvelope()
       .then((saved) => {
         setEnvelope(saved);
-        setMode(saved ? 'unlock' : 'create');
+        setMode('welcome');
       })
       .catch(() => {
         setError('Không đọc được kho dữ liệu trên thiết bị này.');
-        setMode('create');
+        setMode('welcome');
       });
   }, []);
 
@@ -155,7 +155,7 @@ export default function App() {
       setDataKey(created.dataKey);
       setPendingRecovery(recoveryCode);
       setRecoveryConfirmed(false);
-      setMode('recovery');
+      setMode('recoveryCode');
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Không tạo được kho mã hóa.');
     } finally {
@@ -195,19 +195,40 @@ export default function App() {
   }
 
   async function handleRestore(file: File, secret: string, method: 'password' | 'recovery') {
-    const restoredEnvelope = parseBackup(await file.text());
-    const unlocked = await unlockVault(restoredEnvelope, secret, method);
-    await saveVaultEnvelope(restoredEnvelope);
-    setEnvelope(restoredEnvelope);
-    setData(unlocked.data);
-    setDataKey(unlocked.dataKey);
+    const restored = await restoreBackup(await file.text(), secret, method, saveVaultEnvelope);
+    setEnvelope(restored.envelope);
+    setData(restored.data);
+    setDataKey(restored.dataKey);
     setMode('app');
     setNotice('Đã khôi phục kho dữ liệu từ file sao lưu mã hóa.');
   }
 
   if (mode === 'loading') return <main className="auth-shell"><section className="auth-card">Đang mở Sổ Sức Khỏe Tự Quản…</section></main>;
 
-  if (mode === 'create' || mode === 'unlock' || mode === 'recovery') {
+  if (mode === 'welcome') {
+    return (
+      <main className="auth-shell">
+        <section className="auth-card">
+          <div className="brand-mark">♥</div>
+          <p className="eyebrow">Sổ Sức Khỏe Tự Quản</p>
+          <h1>Tổ Ấm Tin Cậy</h1>
+          <p>Hồ sơ sức khỏe được mã hóa và lưu trên thiết bị của gia đình bạn.</p>
+          <div className="welcome-choices">
+            <button className="primary" onClick={() => { setError(''); setMode(envelope ? 'unlock' : 'create'); }}>
+              <strong>{envelope ? 'Mở kho trên thiết bị' : 'Tôi dùng lần đầu'}</strong><span>{envelope ? 'Mở kho hồ sơ đang lưu trên thiết bị này' : 'Tạo kho hồ sơ mã hóa mới'}</span>
+            </button>
+            <button onClick={() => { setError(''); setMode('restore'); }}>
+              <strong>Tôi đã có kho hồ sơ</strong><span>Khôi phục từ file sao lưu mã hóa</span>
+            </button>
+          </div>
+          <div className="divider"><span>hoặc</span></div>
+          <button className="sample-button" onClick={enterSample}>Vào xem dữ liệu mẫu — không cần mật khẩu</button>
+        </section>
+      </main>
+    );
+  }
+
+  if (mode === 'create' || mode === 'unlock' || mode === 'recoveryCode' || mode === 'restore') {
     return (
       <main className="auth-shell">
         <section className="auth-card">
@@ -246,7 +267,7 @@ export default function App() {
               </form>
             </>
           )}
-          {mode === 'recovery' && (
+          {mode === 'recoveryCode' && (
             <>
               <h1>Cất mã khôi phục</h1>
               <p>Mã này chỉ hiện một lần ở bước tạo kho. Hãy in ra giấy hoặc lưu trong trình quản lý mật khẩu, tách khỏi thiết bị.</p>
@@ -264,13 +285,15 @@ export default function App() {
               </button>
             </>
           )}
-          {mode !== 'recovery' && (
+          {mode !== 'recoveryCode' && mode !== 'restore' && (
             <>
               <div className="divider"><span>hoặc</span></div>
               <button className="sample-button" onClick={enterSample}>Vào xem dữ liệu mẫu — không cần mật khẩu</button>
               <RestoreBox onRestore={handleRestore} />
             </>
           )}
+          {mode === 'restore' && <><h1>Khôi phục kho hồ sơ</h1><p>Chọn file sao lưu mã hóa và mở bằng mật khẩu chính hoặc mã khôi phục.</p><RestoreBox onRestore={handleRestore} initiallyOpen /></>}
+          <button className="back-button" onClick={() => { setError(''); setMode('welcome'); }}>Quay lại lựa chọn ban đầu</button>
         </section>
       </main>
     );
@@ -346,7 +369,7 @@ export default function App() {
   );
 }
 
-function RestoreBox({ onRestore }: { onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void> }) {
+function RestoreBox({ onRestore, initiallyOpen = false }: { onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>; initiallyOpen?: boolean }) {
   const [message, setMessage] = useState('');
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -360,7 +383,7 @@ function RestoreBox({ onRestore }: { onRestore: (file: File, secret: string, met
     }
   }
   return (
-    <details className="restore-box">
+    <details className="restore-box" open={initiallyOpen}>
       <summary>Khôi phục từ file sao lưu mã hóa</summary>
       <form onSubmit={submit} className="form-stack">
         <label>File sao lưu<input name="backup" type="file" accept="application/json,.json" /></label>
