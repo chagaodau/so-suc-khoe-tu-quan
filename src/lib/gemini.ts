@@ -90,9 +90,16 @@ export async function requestGemini(file: File, apiKey: string, model: string): 
   });
   const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
   const payload = buildGeminiRequest(file, base64);
-  const response = await fetch(`${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify(payload),
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TimeoutError') throw new Error('Gemini chưa phản hồi sau 90 giây. Hãy thử lại.');
+    throw new Error('Không kết nối được tới Gemini. Hãy kiểm tra mạng rồi thử lại.');
+  }
   if (!response.ok) {
     let detail = '';
     try { detail = cleanString((await response.json())?.error?.message, 300); } catch { /* ignore invalid error response */ }
