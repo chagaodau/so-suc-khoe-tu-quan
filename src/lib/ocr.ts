@@ -183,7 +183,6 @@ async function runTesseract(source: File | HTMLCanvasElement[], progress: (messa
   const worker = await createWorker('vie', 1, {
     workerPath: 'https://cdn.jsdelivr.net/npm/tesseract.js@v6.0.1/dist/worker.min.js',
     corePath: 'https://cdn.jsdelivr.net/npm/tesseract.js-core@v6.1.2',
-    langPath: 'https://cdn.jsdelivr.net/npm/@tesseract.js-data',
     logger: (event) => { if (event.status === 'recognizing text') progress(`Đang nhận dạng… ${Math.round((event.progress ?? 0) * 100)}%`); },
   });
   try {
