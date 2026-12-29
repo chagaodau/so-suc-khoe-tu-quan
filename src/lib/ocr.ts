@@ -142,9 +142,14 @@ export function parseMedicalText(text: string, members: Member[] = []): OcrField
     if (inMedication && line) medicationLines.push(line);
   }
   const medication = medicationLines.length ? medicationLines.join('\n') : labeledValue(text, ['thuoc dieu tri', 'thuoc', 'medication']);
-  if (!type && medicationLines.length >= 2) type = 'Toa thuốc';
-  const populated = [memberId, type, visit, facility, diagnosis, medication, followUpDate].filter(Boolean).length;
-  return { memberId, type, date: visit, facility, diagnosis, medication, followUpDate, confidence: populated >= 4 ? 'high' : populated >= 2 ? 'medium' : 'low' };
+  const flat = text.replace(/\s+/g, ' ');
+  const inlineDiagnosis = flat.match(/CDXD\s*[:：]\s*(.+?)\s+(?:\|\s*)?1\s*[.)]\s+/i)?.[1]?.trim();
+  const inlineMedication = flat.match(/(?:^|\s)(1\s*[.)]\s+.+?)(?=\s+Ng[aà]y\s+\d{1,2}\s+th|\s+C[oộ]ng\s+kho|$)/i)?.[1]?.trim();
+  const finalDiagnosis = diagnosis ?? inlineDiagnosis;
+  const finalMedication = medicationLines.length >= 2 ? medication : (inlineMedication ?? medication);
+  if (!type && (medicationLines.length >= 2 || inlineMedication)) type = 'Toa thuốc';
+  const populated = [memberId, type, visit, facility, finalDiagnosis, finalMedication, followUpDate].filter(Boolean).length;
+  return { memberId, type, date: visit, facility, diagnosis: finalDiagnosis, medication: finalMedication, followUpDate, confidence: populated >= 4 ? 'high' : populated >= 2 ? 'medium' : 'low' };
 }
 
 export async function readDocument(file: File, progress: (message: string) => void): Promise<string> {
@@ -187,7 +192,7 @@ async function runTesseract(source: File | HTMLCanvasElement[], progress: (messa
   });
   try {
     let text = '';
-    await worker.setParameters({ tessedit_pageseg_mode: '3' as import('tesseract.js').PSM, preserve_interword_spaces: '1' });
+    await worker.setParameters({ tessedit_pageseg_mode: '3' as import('tesseract.js').PSM });
     for (const item of Array.isArray(source) ? source : [source]) text += (await worker.recognize(await preprocess(item))).data.text + '\n';
     return text;
   } finally { await worker.terminate(); }
@@ -212,9 +217,10 @@ async function preprocess(source: File | HTMLCanvasElement): Promise<HTMLCanvasE
   if (source instanceof HTMLCanvasElement) ctx.drawImage(source, 0, 0);
   const image = ctx.getImageData(0, 0, width, height);
   for (let i = 0; i < image.data.length; i += 4) {
+    const alpha = image.data[i + 3] / 255;
     const gray = 0.299 * image.data[i] + 0.587 * image.data[i + 1] + 0.114 * image.data[i + 2];
-    const contrasted = Math.max(0, Math.min(255, gray));
-    image.data[i] = image.data[i + 1] = image.data[i + 2] = contrasted;
+    const contrasted = Math.round(alpha * gray + (1 - alpha) * 255);
+    image.data[i] = image.data[i + 1] = image.data[i + 2] = contrasted; image.data[i + 3] = 255;
   }
   ctx.putImageData(image, 0, 0);
   return canvas;
