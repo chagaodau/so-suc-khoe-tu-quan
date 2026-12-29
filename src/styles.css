@@ -134,3 +134,6 @@ h3 { margin: 0 0 .25rem; }
   .history-list div { display: grid; }
   .topbar span { display: none; }
 }
+
+.check-row { display: flex; align-items: center; gap: .65rem; margin: 1rem 0; cursor: pointer; }
+.check-row input[type='checkbox'] { width: 1.15rem; height: 1.15rem; flex: 0 0 auto; margin: 0; }
