@@ -1,6 +1,7 @@
 import type { Member } from '../types';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 export interface GeminiFields {
@@ -92,20 +93,26 @@ export async function requestGemini(file: File, apiKey: string, model: string): 
   });
   const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
   const payload = buildGeminiRequest(file, base64);
-  let response: Response;
-  try {
-    response = await fetch(`${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(90_000),
-    });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'TimeoutError') throw new Error('Gemini chưa phản hồi sau 90 giây. Hãy thử lại.');
-    throw new Error('Không kết nối được tới Gemini. Hãy kiểm tra mạng rồi thử lại.');
-  }
-  if (!response.ok) {
+  const models = [...new Set([model, ...GEMINI_FALLBACK_MODELS])];
+  let lastError: Error | null = null;
+  for (const currentModel of models) {
+    let response: Response;
+    try {
+      response = await fetch(`${GEMINI_API_BASE}/${encodeURIComponent(currentModel)}:generateContent`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(90_000),
+      });
+    } catch (error) {
+      lastError = error instanceof DOMException && error.name === 'TimeoutError'
+        ? new Error(`Gemini ${currentModel} chưa phản hồi sau 90 giây.`)
+        : new Error(`Không kết nối được tới Gemini ${currentModel}.`);
+      continue;
+    }
+    if (response.ok) return parseGeminiResponse(await response.json());
     let detail = '';
     try { detail = cleanString((await response.json())?.error?.message, 300); } catch { /* ignore invalid error response */ }
-    throw new Error(`Gemini HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    lastError = new Error(`Gemini ${currentModel} HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    if (![429, 500, 502, 503, 504].includes(response.status)) throw lastError;
   }
-  return parseGeminiResponse(await response.json());
+  throw lastError ?? new Error('Gemini không phản hồi. Hãy thử lại.');
 }
