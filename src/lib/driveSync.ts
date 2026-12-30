@@ -60,8 +60,9 @@ export async function connectDrive(options: { prompt?: string; loginHint?: strin
   await loadGIS();
   if (!window.google?.accounts?.oauth2) throw new Error('Google Identity Services chưa sẵn sàng.');
   const scope = options.includeIdentityScopes === false ? 'https://www.googleapis.com/auth/drive.file' : SCOPE;
-  tokenClient = window.google.accounts.oauth2.initTokenClient({ client_id: CLIENT_ID, scope, callback: (response: { access_token?: string; expires_in?: number; error?: string }) => {
+  tokenClient = window.google.accounts.oauth2.initTokenClient({ client_id: CLIENT_ID, scope, callback: (response: { access_token?: string; expires_in?: number; error?: string; scope?: string }) => {
     if (response.error || !response.access_token) { tokenReject?.(new Error('Google không cấp quyền truy cập Drive.')); return; }
+    if (response.scope && !response.scope.split(' ').includes('https://www.googleapis.com/auth/drive.file')) { tokenReject?.(new Error('Chưa cấp quyền file Google Drive cho ứng dụng. Hãy kết nối lại và tick quyền Drive.')); return; }
     token = { value: response.access_token, expires: Date.now() + (response.expires_in ?? 3600) * 1000 }; tokenResolve?.(token.value); tokenResolve = null; tokenReject = null;
   } });
   await new Promise<void>((resolve, reject) => { tokenResolve = () => resolve(); tokenReject = reject; tokenClient!.requestAccessToken({ prompt: options.prompt ?? '', hint: options.loginHint }); });
@@ -72,12 +73,27 @@ export async function connectDrive(options: { prompt?: string; loginHint?: strin
   if (!profile.email) throw new Error('Google không trả về email tài khoản.');
   return profile.email;
 }
+export function clearDriveToken() { token = null; }
 export function disconnectDrive() { const old = token?.value; token = null; tokenClient = null; tokenResolve = null; tokenReject = null; if (old) window.google?.accounts?.oauth2?.revoke(old, () => undefined); }
 export function hasDriveToken() { return Boolean(token && token.expires > Date.now() + 30000); }
 async function authToken(): Promise<string> { if (!hasDriveToken()) throw new Error('Kết nối Google Drive đã hết hạn. Hãy kết nối lại.'); return token!.value; }
+export async function driveError(response: Response, action = 'Google Drive'): Promise<Error> {
+  let reason = '';
+  let message = '';
+  try {
+    const body = await response.clone().json() as { error?: { message?: string; errors?: { reason?: string }[]; status?: string } };
+    reason = body.error?.errors?.[0]?.reason ?? body.error?.status ?? '';
+    message = body.error?.message ?? '';
+  } catch { /* Google sometimes returns an empty body. */ }
+  const detail = [reason, message].filter(Boolean).join(': ');
+  const hint = response.status === 403
+    ? ' Hãy bấm Kết nối Google Drive lại và tick quyền file Drive; nếu vẫn lỗi, kiểm tra Google Drive API còn bật trong project.'
+    : '';
+  return new Error(`${action} lỗi (${response.status})${detail ? ` — ${detail}` : ''}.${hint}`);
+}
 async function api(path: string, init: RequestInit = {}) {
   const response = await fetch(`${API}${path}`, { ...init, headers: { Authorization: `Bearer ${await authToken()}`, ...(init.headers ?? {}) } });
-  if (!response.ok) throw new Error(`Google Drive lỗi (${response.status}).`);
+  if (!response.ok) throw await driveError(response);
   return response;
 }
 async function list(q: string, fields = 'files(id,name,mimeType)') {
@@ -89,12 +105,12 @@ async function createFile(metadata: object, content?: string) {
   const boundary = `sync_${crypto.randomUUID()}`;
   const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n${content === undefined ? `--${boundary}--` : `--${boundary}\r\nContent-Type: application/json\r\n\r\n${content}\r\n--${boundary}--`}`;
   const response = await fetch(`${UPLOAD}?uploadType=multipart&fields=id,name,mimeType`, { method: 'POST', headers: { Authorization: `Bearer ${await authToken()}`, 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
-  if (!response.ok) throw new Error(`Không tải được file lên Drive (${response.status}).`);
+  if (!response.ok) throw await driveError(response, 'Tải file lên Google Drive');
   return await response.json() as DriveFile;
 }
 async function updateFile(id: string, content: string) {
   const response = await fetch(`${UPLOAD}/${encodeURIComponent(id)}?uploadType=media`, { method: 'PATCH', headers: { Authorization: `Bearer ${await authToken()}`, 'Content-Type': 'application/json' }, body: content });
-  if (!response.ok) throw new Error(`Không cập nhật được con trỏ Drive (${response.status}).`);
+  if (!response.ok) throw await driveError(response, 'Cập nhật Google Drive');
 }
 async function readFile(id: string) { return await (await api(`/files/${encodeURIComponent(id)}?alt=media`)).text(); }
 async function folder(): Promise<DriveFile> {
@@ -133,7 +149,7 @@ export async function uploadAttachmentBlob(encrypted: Uint8Array, folderId: stri
   const suffix = new TextEncoder().encode(`\r\n--${boundary}--`);
   const body = new Uint8Array(prefix.length + encrypted.length + suffix.length); body.set(prefix); body.set(encrypted, prefix.length); body.set(suffix, prefix.length + encrypted.length);
   const response = await fetch(`${UPLOAD}?uploadType=multipart&fields=id`, { method: 'POST', headers: { Authorization: `Bearer ${await authToken()}`, 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
-  if (!response.ok) throw new Error(`Không tải được chứng từ mã hóa lên Drive (${response.status}).`);
+  if (!response.ok) throw await driveError(response, 'Tải chứng từ lên Google Drive');
   return (await response.json() as { id: string }).id;
 }
 export async function downloadAttachmentBlob(id: string): Promise<Uint8Array> {

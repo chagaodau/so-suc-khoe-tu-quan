@@ -21,7 +21,7 @@ import {
   updateVaultPayload,
 } from './lib/crypto';
 import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, saveEncryptedAttachment, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
-import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
+import { clearDriveToken, connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { collectBackupAttachments, getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
 import { appointmentsIcs, daysUntil, formatDate, growthEligible, nextGrowthDate, shouldRemindBackup, todayIso, upcomingAppointments } from './lib/dates';
@@ -196,7 +196,7 @@ export default function App() {
   async function connectGoogleDrive() {
     setSyncError(''); setSyncStatus('Đang kết nối Google Drive…');
     try {
-      const email = await connectDrive({ prompt: '', loginHint: googleAccountHint ?? undefined, includeIdentityScopes: true });
+      const email = await connectDrive({ prompt: 'consent', loginHint: googleAccountHint ?? undefined, includeIdentityScopes: true });
       setGoogleAccountHint(email);
       await saveGoogleAccountHint(email);
       setDriveTokenVersion((version) => version + 1);
@@ -213,7 +213,7 @@ export default function App() {
         setSyncStatus('Drive chưa có Sổ Sức Khỏe. Chọn “Tải bản trên thiết bị lên” để bắt đầu.'); return;
       }
       setSyncStatus(remote.snapshot ? 'Đã kết nối Google Drive' : 'Drive sẵn sàng');
-    } catch (caught) { setSyncStatus('Kết nối thất bại'); setSyncError(caught instanceof Error ? caught.message : 'Không kết nối được Google Drive.'); }
+    } catch (caught) { const message = caught instanceof Error ? caught.message : 'Không kết nối được Google Drive.'; if (message.includes('(403)')) { clearDriveToken(); setDriveTokenVersion((version) => version + 1); } setSyncStatus('Kết nối thất bại'); setSyncError(message); }
   }
   async function syncDrive(local = envelope, force: 'local' | 'remote' | undefined = undefined) {
     if (!local || !hasDriveToken()) return;
@@ -254,7 +254,7 @@ export default function App() {
       const pointer = await uploadSnapshot(local, remote.folderId, remote.pointerId, remote.pointer);
       const next = { folderId: remote.folderId, pointerId: remote.pointerId!, revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
       setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); setRemoteEnvelope(null);
-    } catch (caught) { setSyncStatus('Chưa đồng bộ'); setSyncError(caught instanceof Error ? caught.message : 'Đồng bộ thất bại.'); }
+    } catch (caught) { const message = caught instanceof Error ? caught.message : 'Đồng bộ thất bại.'; if (message.includes('(403)')) { clearDriveToken(); setDriveTokenVersion((version) => version + 1); } setSyncStatus('Chưa đồng bộ'); setSyncError(message); }
   }
   async function chooseDriveVersion() {
     if (!remoteEnvelope || !remotePointer || !remoteLocation) return;
@@ -1161,7 +1161,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
         <p>Nhắc lịch hiện trong ứng dụng.</p>
       </SettingsGroup>
       <SettingsGroup title="Thông tin">
-        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.1</strong></p>
+        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.2</strong></p>
         <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
         <p>OneDrive chưa kết nối.</p>
       </SettingsGroup>
