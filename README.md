@@ -13,7 +13,7 @@
 - Quên cả mật khẩu chính lẫn mã khôi phục thì không ai khôi phục được dữ liệu, kể cả người phát triển ứng dụng.
 - Không đưa mật khẩu, mã khôi phục, token hoặc hồ sơ thật vào mã nguồn hay GitHub.
 
-## Trạng thái bản 0.2.0
+## Trạng thái bản 0.2.1
 
 Đã hoạt động:
 
@@ -24,7 +24,7 @@
 - OCR trên thiết bị và Gemini đọc chứng từ bằng API key của người dùng, chỉ gửi file sau khi đồng ý từng lần.
 - Lịch hẹn sắp tới dạng slide trượt ngang; tạo/sửa/xóa lịch nhắc thủ công cho tái khám, tiêm chủng và hẹn khác.
 - Đồng bộ lịch là chức năng chung: Google Lịch qua Calendar API với quyền `calendar.app.created`, hoặc file `.ics` cho lịch thiết bị; mặc định ẩn nội dung sức khỏe trên lịch bên ngoài.
-- Sao Lưu - Khôi Phục, pop-up nhắc sao lưu mỗi tuần một lần và công tắc Nhắc Nhở Sao Lưu Định Kỳ.
+- Sao Lưu - Khôi Phục đầy đủ chứng từ mã hóa, khôi phục không cần Google Drive; pop-up nhắc sao lưu mỗi tuần một lần và công tắc Nhắc Nhở Sao Lưu Định Kỳ.
 - Tự khóa sau thời gian đã chọn; công tắc Khóa khi tắt màn hình mặc định bật.
 - Theo dõi cân nặng/chiều cao cho trẻ, thành viên và ảnh gia đình.
 - PWA với manifest và service worker.
@@ -35,7 +35,6 @@ Chưa hoàn thiện:
 
 - OneDrive.
 - AI tham vấn sức khỏe.
-- Sao lưu thủ công gói kèm toàn bộ blob chứng từ riêng; hiện khôi phục chứng từ tách riêng cần Google Drive.
 - Thông báo đẩy khi đóng ứng dụng, APK Android và setup.exe Windows.
 
 ## Chạy trên máy

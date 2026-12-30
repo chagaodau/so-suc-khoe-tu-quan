@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  bytesToBase64,
   changeVaultPassword,
   decryptAttachment,
   encryptAttachment,
@@ -71,6 +72,24 @@ describe('vault encryption', () => {
       data: { members: [{ role: 'Mẹ' }] },
     });
     expect(persist).toHaveBeenCalledOnce();
-    expect(persist).toHaveBeenCalledWith(envelope);
+    expect(persist).toHaveBeenCalledWith(envelope, []);
+  });
+  it('restores a full backup with encrypted attachments and rejects a missing attachment', async () => {
+    const recovery = generateRecoveryCode();
+    const base = createInitialData('Cha', 'Nguyễn An');
+    const { envelope, dataKey } = await createVault(base, 'mat-khau-sao-luu', recovery);
+    const encrypted = await encryptAttachment(dataKey, new TextEncoder().encode('full backup attachment'));
+    const data = { ...base, documents: [{ id: 'doc', memberId: base.members[0].id, type: 'Đơn thuốc', date: '2026-01-01', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false, createdAt: '2026-01-01', attachmentRef: { id: 'att', mimeType: 'application/pdf', size: 22, checksum: encrypted.checksum, state: 'synced' as const } }] };
+    const updated = await updateVaultPayload(envelope, dataKey, data);
+    const attachment = { id: 'att', iv: encrypted.iv, ciphertext: bytesToBase64(encrypted.ciphertext) };
+    const persist = vi.fn(async () => undefined);
+    await expect(restoreBackup(JSON.stringify(makeBackup(updated, [attachment])), 'mat-khau-sao-luu', 'password', persist))
+      .resolves.toMatchObject({ attachments: [attachment], missingAttachments: 0 });
+    expect(persist).toHaveBeenCalledWith(updated, [attachment]);
+
+    const missingPersist = vi.fn(async () => undefined);
+    await expect(restoreBackup(JSON.stringify(makeBackup(updated, [])), 'mat-khau-sao-luu', 'password', missingPersist))
+      .rejects.toThrow('thiếu chứng từ');
+    expect(missingPersist).not.toHaveBeenCalled();
   });
 });

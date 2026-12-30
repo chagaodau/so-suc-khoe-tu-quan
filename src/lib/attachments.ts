@@ -1,4 +1,4 @@
-import type { AppData, HealthDocument } from '../types';
+import type { AppData, BackupAttachment, HealthDocument } from '../types';
 import { decryptAttachment, encryptAttachment, base64ToBytes, bytesToBase64 } from './crypto';
 import { downloadAttachmentBlob, uploadAttachmentBlob } from './driveSync';
 import { loadEncryptedAttachment, saveEncryptedAttachment } from './storage';
@@ -56,4 +56,40 @@ export async function getAttachmentBytes(doc: HealthDocument, key: CryptoKey): P
   }
   if (!local) throw new Error('Không tìm thấy chứng từ trên thiết bị hoặc Drive.');
   return decryptAttachment(key, local.iv, new Uint8Array(local.ciphertext), doc.attachmentRef.checksum);
+}
+
+
+/** Collect every separated encrypted attachment for a self-contained backup. */
+export async function collectBackupAttachments(data: AppData, key: CryptoKey): Promise<BackupAttachment[]> {
+  const attachments: BackupAttachment[] = [];
+  const missing: string[] = [];
+  for (const doc of data.documents) {
+    if (!doc.attachmentRef || doc.attachmentDataUrl) continue;
+    let local = await loadEncryptedAttachment(doc.attachmentRef.id);
+    if (!local && doc.attachmentRef.driveFileId) {
+      try {
+        const packet = await downloadAttachmentBlob(doc.attachmentRef.driveFileId);
+        if (packet.length < 29) throw new Error('packet too short');
+        local = { iv: bytesToBase64(packet.slice(0, 12)), ciphertext: packet.slice(12).buffer };
+        await saveEncryptedAttachment(doc.attachmentRef.id, local);
+      } catch {
+        local = null;
+      }
+    }
+    if (!local) {
+      missing.push(doc.attachmentName ?? doc.type);
+      continue;
+    }
+    const ciphertext = new Uint8Array(local.ciphertext);
+    await decryptAttachment(key, local.iv, ciphertext, doc.attachmentRef.checksum);
+    attachments.push({
+      id: doc.attachmentRef.id,
+      iv: local.iv,
+      ciphertext: bytesToBase64(ciphertext),
+    });
+  }
+  if (missing.length) {
+    throw new Error(`Chưa sao lưu được ${missing.length} chứng từ vì chưa lấy được file mã hóa từ thiết bị/Google Drive. Hãy kết nối Google Drive, đồng bộ rồi sao lưu lại.`);
+  }
+  return attachments;
 }

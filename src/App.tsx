@@ -13,16 +13,17 @@ import {
   changeVaultPassword,
   createVault,
   generateRecoveryCode,
+  base64ToBytes,
   makeBackup,
   restoreBackup,
   unlockVault,
   unlockPayloadWithKey,
   updateVaultPayload,
 } from './lib/crypto';
-import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
+import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, saveEncryptedAttachment, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
 import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
-import { getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
+import { collectBackupAttachments, getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
 import { appointmentsIcs, daysUntil, formatDate, growthEligible, nextGrowthDate, shouldRemindBackup, todayIso, upcomingAppointments } from './lib/dates';
 import { syncGoogleCalendar } from './lib/calendarSync';
 import type { OcrFields } from './lib/ocr';
@@ -39,6 +40,16 @@ function downloadText(filename: string, text: string, type = 'text/plain;charset
   link.download = filename;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+async function downloadFullBackup(data: AppData, envelope: VaultEnvelope, dataKey: CryptoKey): Promise<number> {
+  const attachments = await collectBackupAttachments(data, dataKey);
+  downloadText(
+    `so-suc-khoe-tu-quan-sao-luu-${todayIso()}.json`,
+    JSON.stringify(makeBackup(envelope, attachments), null, 2),
+    'application/json;charset=utf-8',
+  );
+  return attachments.length;
 }
 
 function fileToDataUrl(file: File): Promise<string> {
@@ -326,12 +337,22 @@ export default function App() {
   }
 
   async function handleRestore(file: File, secret: string, method: 'password' | 'recovery') {
-    const restored = await restoreBackup(await file.text(), secret, method, saveVaultEnvelope);
+    const restored = await restoreBackup(await file.text(), secret, method, async (restoredEnvelope, attachments) => {
+      for (const attachment of attachments) {
+        await saveEncryptedAttachment(attachment.id, {
+          iv: attachment.iv,
+          ciphertext: base64ToBytes(attachment.ciphertext).slice().buffer,
+        });
+      }
+      await saveVaultEnvelope(restoredEnvelope);
+    });
     setEnvelope(restored.envelope);
     setData(restored.data);
     setDataKey(restored.dataKey);
     setMode('app');
-    setNotice('Đã khôi phục Sổ Sức Khỏe từ file sao lưu mã hóa.');
+    setNotice(restored.missingAttachments
+      ? `Đã khôi phục Sổ Sức Khỏe. File sao lưu cũ còn thiếu ${restored.missingAttachments} chứng từ tách riêng, cần Google Drive để tải lại.`
+      : 'Đã khôi phục đầy đủ Sổ Sức Khỏe và chứng từ từ file sao lưu mã hóa.');
   }
 
   if (mode === 'loading') return <main className="auth-shell"><section className="auth-card">Đang mở Sổ Sức Khỏe Tự Quản…</section></main>;
@@ -450,7 +471,7 @@ export default function App() {
       </header>
       {isSample && <div className="sample-banner">ĐANG XEM DỮ LIỆU MẪU — thay đổi chỉ nằm trong phiên này, không ghi vào Sổ thật. Không nhập hồ sơ thật tại đây.</div>}
       {notice && <div className="notice">{notice}<button aria-label="Đóng thông báo" onClick={() => setNotice('')}>×</button></div>}
-      {showBackupReminder && envelope && !isSample && <div className="modal-backdrop" role="presentation"><section className="backup-modal" role="dialog" aria-modal="true" aria-labelledby="backup-reminder-title"><div className="backup-icon" aria-hidden="true">↓</div><p className="backup-kicker">Đã đến hạn sao lưu</p><h2 id="backup-reminder-title">Nhắc sao lưu định kỳ</h2><p>{data.settings.lastBackupAt ? `Đã một tuần kể từ lần sao lưu gần nhất (${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}). ` : ''}Sao lưu ngay để giữ bản sao mới nhất của Sổ Sức Khỏe.</p><div className="button-row"><button onClick={() => { const now = new Date().toISOString(); void persistData({ ...data, settings: { ...data.settings, lastBackupReminderAt: now } }); setShowBackupReminder(false); }}>Bỏ qua</button><button className="backup-primary" onClick={() => { downloadText(`so-suc-khoe-tu-quan-sao-luu-${todayIso()}.json`, JSON.stringify(makeBackup(envelope), null, 2), 'application/json;charset=utf-8'); const now = new Date().toISOString(); void persistData({ ...data, settings: { ...data.settings, lastBackupAt: now, lastBackupReminderAt: now } }); setShowBackupReminder(false); setNotice('Đã sao lưu dữ liệu.'); }}>Sao lưu ngay</button></div></section></div>}
+      {showBackupReminder && envelope && !isSample && <div className="modal-backdrop" role="presentation"><section className="backup-modal" role="dialog" aria-modal="true" aria-labelledby="backup-reminder-title"><div className="backup-icon" aria-hidden="true">↓</div><p className="backup-kicker">Đã đến hạn sao lưu</p><h2 id="backup-reminder-title">Nhắc sao lưu định kỳ</h2><p>{data.settings.lastBackupAt ? `Đã một tuần kể từ lần sao lưu gần nhất (${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}). ` : ''}Sao lưu ngay để giữ bản sao mới nhất của Sổ Sức Khỏe.</p><div className="button-row"><button onClick={() => { const now = new Date().toISOString(); void persistData({ ...data, settings: { ...data.settings, lastBackupReminderAt: now } }); setShowBackupReminder(false); }}>Bỏ qua</button><button className="backup-primary" disabled={!dataKey} onClick={() => { if (!dataKey) return; void downloadFullBackup(data, envelope, dataKey).then(async (count) => { const now = new Date().toISOString(); await persistData({ ...data, settings: { ...data.settings, lastBackupAt: now, lastBackupReminderAt: now } }); setShowBackupReminder(false); setNotice(`Đã sao lưu đầy đủ dữ liệu và ${count} chứng từ mã hóa.`); }).catch((caught) => setNotice(caught instanceof Error ? caught.message : 'Chưa sao lưu được dữ liệu.')); }}>Sao lưu ngay</button></div></section></div>}
       <main className="content">
         {view === 'dashboard' && (
           <Dashboard
@@ -1044,6 +1065,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   const [message, setMessage] = useState('');
   const [geminiKeyDraft, setGeminiKeyDraft] = useState(data.settings.geminiApiKey ?? '');
   const [geminiModelDraft, setGeminiModelDraft] = useState(data.settings.geminiModel ?? DEFAULT_GEMINI_MODEL);
+  const [backupBusy, setBackupBusy] = useState(false);
   async function updateSettings(patch: Partial<AppData['settings']>) {
     await onChange({ ...data, settings: { ...data.settings, ...patch } });
   }
@@ -1051,14 +1073,17 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
     if (file.size > 8 * 1024 * 1024) return setMessage('Ảnh gia đình lớn hơn 8 MB. Hãy chọn ảnh nhỏ hơn.');
     await updateSettings({ familyPhotoDataUrl: await fileToDataUrl(file), showFamilyPhoto: true });
   }
-  function exportBackup() {
-    if (!envelope || isSample) return;
-    downloadText(
-      `so-suc-khoe-tu-quan-sao-luu-${todayIso()}.json`,
-      JSON.stringify(makeBackup(envelope), null, 2),
-      'application/json;charset=utf-8',
-    );
-    onNotice('Đã xuất file sao lưu mã hóa. Hãy cất file cùng mật khẩu/mã khôi phục ở nơi an toàn.');
+  async function exportBackup() {
+    if (!envelope || !dataKey || isSample || backupBusy) return;
+    setBackupBusy(true); setMessage('');
+    try {
+      const count = await downloadFullBackup(data, envelope, dataKey);
+      const now = new Date().toISOString();
+      await updateSettings({ lastBackupAt: now, lastBackupReminderAt: now });
+      onNotice(`Đã sao lưu đầy đủ dữ liệu và ${count} chứng từ mã hóa. Hãy cất file cùng mật khẩu/mã khôi phục ở nơi an toàn.`);
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : 'Chưa sao lưu được dữ liệu.');
+    } finally { setBackupBusy(false); }
   }
   async function submitPassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1126,8 +1151,8 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
         </div>
         <div className="form-stack"><strong>Google Drive · {syncStatus}</strong><small>{pendingAttachments(data).length} chứng từ đang ở thiết bị/chờ tải lên</small>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>Snapshot chứa tham chiếu mã hóa; chứng từ được tải lên thành tệp mã hóa riêng trong attachments/.</small><small>Email tài khoản Google được lưu riêng trong metadata đồng bộ trên thiết bị để gợi ý kết nối im lặng, ngoài Sổ mã hóa.</small></div>
         {conflict && driveRestore && <DriveRestoreBox onConnect={onConnect} envelope={driveRestore} error={syncError} status="Nhập thông tin mở khóa của bản Drive để lưu bản đó trên thiết bị." onRestore={onDriveRestore} />}
-        <p>Chứng từ đã tách riêng cần Google Drive để tải lại sau khôi phục.</p>
-        <button className="primary" disabled={isSample || !envelope} onClick={() => { exportBackup(); void updateSettings({ lastBackupAt: new Date().toISOString(), lastBackupReminderAt: new Date().toISOString() }); }}>Sao Lưu Dữ Liệu{data.settings.lastBackupAt ? ` · ${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}` : ''}</button>
+        <p>File sao lưu gồm cả chứng từ mã hóa, khôi phục không cần Google Drive.</p>
+        <button className="primary" disabled={isSample || !envelope || !dataKey || backupBusy} onClick={() => void exportBackup()}>{backupBusy ? 'Đang sao lưu…' : `Sao Lưu Dữ Liệu${data.settings.lastBackupAt ? ` · ${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}` : ''}`}</button>
         {!isSample && <RestoreBox onRestore={onRestore} />}
       </SettingsGroup>
       <SettingsGroup title="Thông báo">
@@ -1136,7 +1161,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
         <p>Nhắc lịch hiện trong ứng dụng.</p>
       </SettingsGroup>
       <SettingsGroup title="Thông tin">
-        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.0</strong></p>
+        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.1</strong></p>
         <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
         <p>OneDrive chưa kết nối.</p>
       </SettingsGroup>

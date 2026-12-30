@@ -104,9 +104,16 @@ export interface VaultEnvelope {
   };
 }
 
+export interface BackupAttachment {
+  id: string;
+  iv: string;
+  ciphertext: string;
+}
+
 export interface BackupFile {
   format: 'so-suc-khoe-tu-quan-backup';
-  version: 1;
+  version: 1 | 2;
   exportedAt: string;
   vault: VaultEnvelope;
+  attachments?: BackupAttachment[];
 }

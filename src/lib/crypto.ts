@@ -1,4 +1,4 @@
-import type { AppData, BackupFile, VaultEnvelope, WrappedKey } from '../types';
+import type { AppData, BackupAttachment, BackupFile, VaultEnvelope, WrappedKey } from '../types';
 import { normalizeAppData } from './dates';
 
 const encoder = new TextEncoder();
@@ -169,33 +169,78 @@ export async function changeVaultPassword(
   };
 }
 
-export function makeBackup(envelope: VaultEnvelope): BackupFile {
+export function makeBackup(envelope: VaultEnvelope, attachments: BackupAttachment[] = []): BackupFile {
   return {
     format: 'so-suc-khoe-tu-quan-backup',
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     vault: envelope,
+    attachments,
   };
 }
 
-export function parseBackup(text: string): VaultEnvelope {
+export function parseBackupFile(text: string): { envelope: VaultEnvelope; attachments: BackupAttachment[]; version: 1 | 2 } {
   const parsed = JSON.parse(text) as Partial<BackupFile> & Partial<VaultEnvelope>;
-  const vault = parsed.format === 'so-suc-khoe-tu-quan-backup' ? parsed.vault : parsed;
+  const isBackup = parsed.format === 'so-suc-khoe-tu-quan-backup';
+  const vault = isBackup ? parsed.vault : parsed;
   if (!vault || vault.format !== 'so-suc-khoe-tu-quan-vault' || vault.version !== 1) {
     throw new Error('File sao lưu không đúng định dạng của Sổ Sức Khỏe Tự Quản.');
   }
-  return vault as VaultEnvelope;
+  const version: number | undefined = isBackup ? parsed.version : 1;
+  if (version !== 1 && version !== 2) throw new Error('Phiên bản file sao lưu chưa được hỗ trợ.');
+  const attachments = isBackup ? parsed.attachments ?? [] : [];
+  if (!Array.isArray(attachments)) throw new Error('Danh sách chứng từ trong file sao lưu không hợp lệ.');
+  const seen = new Set<string>();
+  for (const attachment of attachments) {
+    if (!attachment || typeof attachment.id !== 'string' || !attachment.id || seen.has(attachment.id) ||
+        typeof attachment.iv !== 'string' || typeof attachment.ciphertext !== 'string') {
+      throw new Error('Chứng từ trong file sao lưu không hợp lệ hoặc bị trùng.');
+    }
+    seen.add(attachment.id);
+    try {
+      if (base64ToBytes(attachment.iv).length !== 12 || base64ToBytes(attachment.ciphertext).length < 17) {
+        throw new Error('invalid attachment packet');
+      }
+    } catch {
+      throw new Error('Chứng từ trong file sao lưu bị hỏng.');
+    }
+  }
+  if (version === 2 && !Array.isArray(parsed.attachments)) {
+    throw new Error('File sao lưu đầy đủ thiếu danh sách chứng từ.');
+  }
+  return { envelope: vault as VaultEnvelope, attachments, version: version as 1 | 2 };
 }
 
-/** Decrypt first, then persist the restored envelope so a bad secret cannot replace a local vault. */
+export function parseBackup(text: string): VaultEnvelope {
+  return parseBackupFile(text).envelope;
+}
+
+/** Decrypt and verify everything first, then persist so a bad backup cannot replace local data. */
 export async function restoreBackup(
   text: string,
   secret: string,
   method: 'password' | 'recovery',
-  persist: (envelope: VaultEnvelope) => Promise<void>,
-): Promise<{ envelope: VaultEnvelope; data: AppData; dataKey: CryptoKey }> {
-  const envelope = parseBackup(text);
+  persist: (envelope: VaultEnvelope, attachments: BackupAttachment[]) => Promise<void>,
+): Promise<{ envelope: VaultEnvelope; data: AppData; dataKey: CryptoKey; attachments: BackupAttachment[]; missingAttachments: number }> {
+  const { envelope, attachments, version } = parseBackupFile(text);
   const unlocked = await unlockVault(envelope, secret, method);
-  await persist(envelope);
-  return { envelope, ...unlocked };
+  const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
+  let missingAttachments = 0;
+  for (const doc of unlocked.data.documents) {
+    if (!doc.attachmentRef || doc.attachmentDataUrl) continue;
+    const attachment = byId.get(doc.attachmentRef.id);
+    if (!attachment) {
+      missingAttachments += 1;
+      if (version === 2) throw new Error('File sao lưu đầy đủ bị thiếu chứng từ; chưa thay dữ liệu trên thiết bị.');
+      continue;
+    }
+    await decryptAttachment(
+      unlocked.dataKey,
+      attachment.iv,
+      base64ToBytes(attachment.ciphertext),
+      doc.attachmentRef.checksum,
+    );
+  }
+  await persist(envelope, attachments);
+  return { envelope, ...unlocked, attachments, missingAttachments };
 }
