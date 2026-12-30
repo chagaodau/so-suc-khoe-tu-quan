@@ -86,3 +86,15 @@ export async function saveVaultEnvelope(envelope: VaultEnvelope): Promise<void> 
     transaction.onerror = () => { db.close(); reject(transaction.error); };
   });
 }
+
+export async function clearLocalVaultData(): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_NAME, SYNC_STORE, ATTACHMENT_STORE], 'readwrite');
+    tx.objectStore(STORE_NAME).clear();
+    tx.objectStore(SYNC_STORE).clear();
+    tx.objectStore(ATTACHMENT_STORE).clear();
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+  });
+}

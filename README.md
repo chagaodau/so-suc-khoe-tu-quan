@@ -13,7 +13,7 @@
 - Quên cả mật khẩu chính lẫn mã khôi phục thì không ai khôi phục được dữ liệu, kể cả người phát triển ứng dụng.
 - Không đưa mật khẩu, mã khôi phục, token hoặc hồ sơ thật vào mã nguồn hay GitHub.
 
-## Trạng thái bản 0.2.3
+## Trạng thái bản 0.2.4
 
 Đã hoạt động:
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'so-suc-khoe-tu-quan-v6';
+const CACHE_NAME = 'so-suc-khoe-tu-quan-v7';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icons/icon.svg'];
 
 self.addEventListener('install', (event) => {

@@ -20,7 +20,7 @@ import {
   unlockPayloadWithKey,
   updateVaultPayload,
 } from './lib/crypto';
-import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, saveEncryptedAttachment, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
+import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, clearLocalVaultData, saveEncryptedAttachment, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
 import { clearDriveToken, connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { collectBackupAttachments, getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
@@ -502,6 +502,7 @@ export default function App() {
             onChange={persistData}
             onEnvelopeChange={setEnvelope}
             onRestore={handleRestore}
+            onReset={async () => { disconnectDrive(); await clearLocalVaultData(); window.location.reload(); }}
             onNotice={setNotice}
             syncStatus={syncStatus}
             syncError={syncError}
@@ -1047,7 +1048,7 @@ function AiView({ data }: { data: AppData }) {
   );
 }
 
-function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore, googleAccountHint }: {
+function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onReset, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore, googleAccountHint }: {
   data: AppData;
   isSample: boolean;
   envelope: VaultEnvelope | null;
@@ -1055,6 +1056,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   onChange: (data: AppData) => Promise<void>;
   onEnvelopeChange: (envelope: VaultEnvelope) => void;
   onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>;
+  onReset: () => Promise<void>;
   onNotice: (notice: string) => void;
   syncStatus: string; syncError: string; syncMeta: SyncMetadata | null; hasToken: boolean; tokenVersion: number;
   onConnect: () => Promise<void>; onSync: () => Promise<void>; onDisconnect: () => Promise<void>;
@@ -1066,6 +1068,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   const [geminiKeyDraft, setGeminiKeyDraft] = useState(data.settings.geminiApiKey ?? '');
   const [geminiModelDraft, setGeminiModelDraft] = useState(data.settings.geminiModel ?? DEFAULT_GEMINI_MODEL);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [resetText, setResetText] = useState('');
   async function updateSettings(patch: Partial<AppData['settings']>) {
     await onChange({ ...data, settings: { ...data.settings, ...patch } });
   }
@@ -1160,8 +1163,13 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
         <ToggleRow label="Nhắc cân đo" checked={data.settings.remindGrowth} onChange={(checked) => updateSettings({ remindGrowth: checked })} />
         <p>Nhắc lịch hiện trong ứng dụng.</p>
       </SettingsGroup>
+      {!isSample && <SettingsGroup title="Tạo Sổ mới">
+        <p>Chỉ dùng khi muốn bỏ Sổ kiểm tra trên thiết bị này để tạo Sổ thật. Dữ liệu trên Google Drive không bị xóa; hãy sao lưu file .json trước nếu còn cần bản hiện tại.</p>
+        <label>Nhập TAO SO MOI để xác nhận<input value={resetText} onChange={(event) => setResetText(event.target.value)} autoComplete="off" /></label>
+        <button className="danger" disabled={resetText.trim().toUpperCase() !== 'TAO SO MOI'} onClick={() => void onReset()}>Xóa Sổ trên thiết bị và tạo Sổ mới</button>
+      </SettingsGroup>}
       <SettingsGroup title="Thông tin">
-        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.3</strong></p>
+        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.4</strong></p>
         <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
         <p>OneDrive chưa kết nối.</p>
       </SettingsGroup>
