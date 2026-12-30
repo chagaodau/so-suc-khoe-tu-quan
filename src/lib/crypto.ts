@@ -1,4 +1,5 @@
 import type { AppData, BackupFile, VaultEnvelope, WrappedKey } from '../types';
+import { normalizeAppData } from './dates';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -80,7 +81,7 @@ async function decryptPayload(dataKey: CryptoKey, payload: VaultEnvelope['payloa
     dataKey,
     base64ToBytes(payload.ciphertext) as BufferSource,
   );
-  return JSON.parse(decoder.decode(plaintext)) as AppData;
+  return normalizeAppData(JSON.parse(decoder.decode(plaintext)) as AppData);
 }
 
 export function generateRecoveryCode(): string {

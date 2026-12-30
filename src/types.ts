@@ -59,6 +59,21 @@ export interface AppSettings {
   storageProvider: 'local' | 'google-drive' | 'onedrive';
   geminiApiKey?: string;
   geminiModel?: string;
+  fontSize?: 'normal' | 'large' | 'xlarge';
+  autoLockMinutes?: number;
+  lockOnHide?: boolean;
+  backupReminders?: boolean;
+  lastBackupAt?: string;
+  lastBackupReminderAt?: string;
+  calendarSync?: 'none' | 'google' | 'device';
+  hideCalendarDetails?: boolean;
+  googleCalendarId?: string;
+  googleCalendarSyncedAt?: string;
+}
+
+export interface ManualReminder {
+  id: string; memberId: string; kind: 'follow-up' | 'vaccination' | 'other';
+  title: string; date: string; time?: string; location?: string; remindBeforeMinutes?: number;
 }
 
 export interface AppData {
@@ -67,6 +82,7 @@ export interface AppData {
   members: Member[];
   documents: HealthDocument[];
   settings: AppSettings;
+  reminders?: ManualReminder[];
 }
 
 export interface WrappedKey {

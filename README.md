@@ -6,36 +6,37 @@
 
 ## Nguyên tắc dữ liệu tự giữ
 
-- Kho hồ sơ được mã hóa bằng AES-GCM 256.
+- Sổ Sức Khỏe được mã hóa bằng AES-GCM 256.
 - Mật khẩu chính và mã khôi phục được xử lý bằng PBKDF2-SHA256 để bọc khóa dữ liệu.
 - Bản đầu lưu gói đã mã hóa trong IndexedDB của trình duyệt trên thiết bị.
 - Người dùng có thể xuất file sao lưu đã mã hóa và tự cất lên Google Drive, OneDrive, USB hoặc nơi khác.
 - Quên cả mật khẩu chính lẫn mã khôi phục thì không ai khôi phục được dữ liệu, kể cả người phát triển ứng dụng.
 - Không đưa mật khẩu, mã khôi phục, token hoặc hồ sơ thật vào mã nguồn hay GitHub.
 
-## Trạng thái bản 0.1.0
+## Trạng thái bản 0.2.0
 
 Đã hoạt động:
 
-- Tạo kho lần đầu, chọn vai trò chủ tài khoản, hiện mã khôi phục một lần.
-- Mở kho bằng mật khẩu hoặc mã khôi phục; sai thông tin không lộ dữ liệu.
-- Khóa ngay và tự khóa sau 5 phút không thao tác.
-- Đổi mật khẩu chính; mã khôi phục cũ vẫn dùng được.
-- Chế độ dữ liệu mẫu riêng, có cảnh báo rõ và không ghi vào kho thật.
-- Dashboard “Tổ Ấm Tin Cậy”: thanh ngày tự rút gọn, ảnh gia đình, lịch sắp đến và số liệu tổng quan.
-- Quản lý thành viên, ảnh đại diện, ngày sinh và vai trò gia đình.
-- Thêm/xóa chứng từ, đính kèm ảnh/PDF nhỏ, đánh dấu cần xem lại, nhắc tái khám.
-- Theo dõi cân nặng/chiều cao cho trẻ: bật/tắt riêng, chọn tần suất, nhập số đo, xem lịch sử và lịch kế tiếp.
-- Cài đặt 5 nhóm, bật/tắt và thay ảnh gia đình.
-- Xuất/khôi phục file sao lưu đã mã hóa.
-- PWA cơ bản với manifest và service worker.
+- Tạo/Mở Sổ Sức Khỏe Gia Đình, chủ hộ, mật khẩu chính và mã khôi phục.
+- Giao diện Be Vietnam Pro, tông D Hy Vọng, cỡ chữ Bình thường/Lớn/Rất lớn.
+- Hồ sơ dạng danh sách gọn, Chi Tiết khi bấm, xem/tải chứng từ.
+- Đồng bộ Google Drive bằng thư mục nhìn thấy được, quyền `drive.file`, snapshot và chứng từ mã hóa riêng.
+- OCR trên thiết bị và Gemini đọc chứng từ bằng API key của người dùng, chỉ gửi file sau khi đồng ý từng lần.
+- Lịch hẹn sắp tới dạng slide trượt ngang; tạo/sửa/xóa lịch nhắc thủ công cho tái khám, tiêm chủng và hẹn khác.
+- Đồng bộ lịch là chức năng chung: Google Lịch qua Calendar API với quyền `calendar.app.created`, hoặc file `.ics` cho lịch thiết bị; mặc định ẩn nội dung sức khỏe trên lịch bên ngoài.
+- Sao Lưu - Khôi Phục, pop-up nhắc sao lưu mỗi tuần một lần và công tắc Nhắc Nhở Sao Lưu Định Kỳ.
+- Tự khóa sau thời gian đã chọn; công tắc Khóa khi tắt màn hình mặc định bật.
+- Theo dõi cân nặng/chiều cao cho trẻ, thành viên và ảnh gia đình.
+- PWA với manifest và service worker.
 
-Chưa nối thật ở bản đầu:
+Cần cấu hình phía chủ dự án để Google Lịch chạy thật: bật Google Calendar API trong Google Cloud và thêm quyền `https://www.googleapis.com/auth/calendar.app.created` vào OAuth consent screen. Nếu chưa cấu hình, ứng dụng báo lỗi rõ và không giả lập đồng bộ thành công.
 
-- Đồng bộ tự động Google Drive và OneDrive. Hiện chỉ xuất file mã hóa để người dùng tự cất lên các dịch vụ đó.
-- OCR tự đọc chứng từ và tự điền thông tin.
-- AI tham vấn. Giao diện hiện chỉ chuẩn bị phạm vi, xem trước và nguyên tắc đồng ý; không gửi dữ liệu đi đâu.
-- Thông báo đẩy khi đóng ứng dụng, biểu đồ chuẩn tăng trưởng WHO, APK Android và setup.exe Windows.
+Chưa hoàn thiện:
+
+- OneDrive.
+- AI tham vấn sức khỏe.
+- Sao lưu thủ công gói kèm toàn bộ blob chứng từ riêng; hiện khôi phục chứng từ tách riêng cần Google Drive.
+- Thông báo đẩy khi đóng ứng dụng, APK Android và setup.exe Windows.
 
 ## Chạy trên máy
 
@@ -61,7 +62,7 @@ Thư mục `dist/` là bản web tĩnh/PWA sau khi build.
 
 ## Đưa lên GitHub Pages
 
-Kho dự án: `chagaodau/so-suc-khoe-tu-quan`.
+Dự án: `chagaodau/so-suc-khoe-tu-quan`.
 
 Workflow `.github/workflows/pages.yml` build ứng dụng và triển khai GitHub Pages khi có thay đổi trên nhánh `main`. Trong GitHub, vào **Settings → Pages → Build and deployment → Source**, chọn **GitHub Actions**. Địa chỉ dự kiến:
 
@@ -75,13 +76,13 @@ Workflow kiểm tra `.github/workflows/ci.yml` chạy test, kiểm tra kiểu d�
 - Cất mã khôi phục tách khỏi điện thoại/máy tính, ví dụ in ra giấy hoặc lưu trong trình quản lý mật khẩu.
 - Xuất sao lưu mã hóa định kỳ và thử khôi phục trên thiết bị khác.
 - File sao lưu vẫn cần mật khẩu chính hoặc mã khôi phục để mở.
-- Xóa dữ liệu trình duyệt có thể làm mất kho trên thiết bị nếu chưa có file sao lưu.
+- Xóa dữ liệu trình duyệt có thể làm mất Sổ trên thiết bị nếu chưa có file sao lưu.
 - Không chia sẻ file sao lưu kèm mật khẩu/mã khôi phục cho người không được tin cậy.
 
 ## Cấu trúc chính
 
 - `src/App.tsx`: giao diện và luồng sử dụng.
-- `src/lib/crypto.ts`: tạo/mở/cập nhật kho mã hóa và sao lưu.
+- `src/lib/crypto.ts`: tạo/mở/cập nhật Sổ mã hóa và sao lưu.
 - `src/lib/storage.ts`: lưu gói mã hóa trong IndexedDB.
 - `src/lib/dates.ts`: ngày tháng, nhắc lịch và logic cân đo.
 - `src/modules/`: vị trí dành cho cloud storage, OCR và AI ở các mốc sau.
@@ -94,4 +95,4 @@ Dự án hướng tới một lõi dùng chung cho PWA, APK Android và setup.ex
 
 ## Giấy phép
 
-GNU Affero General Public License v3.0 (AGPL-3.0). Xem file `LICENSE` trong kho GitHub.
+GNU Affero General Public License v3.0 (AGPL-3.0). Xem file `LICENSE` trên GitHub.

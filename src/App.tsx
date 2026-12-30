@@ -5,6 +5,7 @@ import {
   type GrowthFrequency,
   type HealthDocument,
   type Member,
+  type ManualReminder,
   type Role,
   type VaultEnvelope,
 } from './types';
@@ -22,14 +23,14 @@ import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, saveGoogleA
 import { connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
-import { daysUntil, formatDate, growthEligible, nextGrowthDate, todayIso } from './lib/dates';
+import { appointmentsIcs, daysUntil, formatDate, growthEligible, nextGrowthDate, shouldRemindBackup, todayIso, upcomingAppointments } from './lib/dates';
+import { syncGoogleCalendar } from './lib/calendarSync';
 import type { OcrFields } from './lib/ocr';
 import { DEFAULT_GEMINI_MODEL, mapGeminiFields, requestGemini, suggestGeminiMember } from './lib/gemini';
 
-type View = 'dashboard' | 'members' | 'documents' | 'reminders' | 'ai' | 'settings';
+type View = 'dashboard' | 'members' | 'documents' | 'add' | 'settings';
 type SessionMode = 'loading' | 'welcome' | 'create' | 'recoveryCode' | 'restore' | 'unlock' | 'app' | 'sample';
 
-const AUTO_LOCK_MS = 5 * 60 * 1000;
 
 function downloadText(filename: string, text: string, type = 'text/plain;charset=utf-8') {
   const url = URL.createObjectURL(new Blob([text], { type }));
@@ -103,6 +104,7 @@ export default function App() {
   const syncTimer = useRef<number | undefined>(undefined);
   const [driveRestore, setDriveRestore] = useState<VaultEnvelope | null>(null);
   const lockTimer = useRef<number | undefined>(undefined);
+  const [showBackupReminder, setShowBackupReminder] = useState(false);
 
   useEffect(() => {
     loadVaultEnvelope()
@@ -111,7 +113,7 @@ export default function App() {
         setMode('welcome');
       })
       .catch(() => {
-        setError('Không đọc được kho dữ liệu trên thiết bị này.');
+        setError('Không đọc được Sổ Sức Khỏe trên thiết bị này.');
         setMode('welcome');
       });
     loadSyncMetadata().then(setSyncMeta).catch(() => undefined);
@@ -136,16 +138,24 @@ export default function App() {
     if (mode !== 'app') return;
     const reset = () => {
       window.clearTimeout(lockTimer.current);
-      lockTimer.current = window.setTimeout(lock, AUTO_LOCK_MS);
+      lockTimer.current = window.setTimeout(lock, (data?.settings.autoLockMinutes ?? 5) * 60 * 1000);
     };
     const events = ['pointerdown', 'keydown', 'touchstart'] as const;
     events.forEach((event) => window.addEventListener(event, reset, { passive: true }));
+    const hide = () => { if (data?.settings.lockOnHide !== false && document.visibilityState === 'hidden') lock(); };
+    document.addEventListener('visibilitychange', hide); window.addEventListener('pagehide', hide);
     reset();
     return () => {
       window.clearTimeout(lockTimer.current);
       events.forEach((event) => window.removeEventListener(event, reset));
+      document.removeEventListener('visibilitychange', hide); window.removeEventListener('pagehide', hide);
     };
-  }, [lock, mode]);
+  }, [lock, mode, data?.settings.autoLockMinutes, data?.settings.lockOnHide]);
+
+  useEffect(() => {
+    if (mode !== 'app' || !data || data.settings.backupReminders === false) { setShowBackupReminder(false); return; }
+    setShowBackupReminder(shouldRemindBackup(data.settings));
+  }, [mode, data?.settings.backupReminders, data?.settings.lastBackupAt, data?.settings.lastBackupReminderAt]);
 
   useEffect(() => {
     if (mode !== 'app' || view !== 'settings' || !data || attemptedAutoReconnect.current ||
@@ -183,13 +193,13 @@ export default function App() {
       setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
       setRemotePointer(remote.pointer); setRemoteEnvelope(remote.snapshot ?? null);
       if (remote.snapshot && !envelope) {
-        setDriveRestore(remote.snapshot); setSyncStatus('Đã tìm thấy kho Drive. Nhập mật khẩu hoặc mã khôi phục để mở.'); return;
+        setDriveRestore(remote.snapshot); setSyncStatus('Đã tìm thấy Sổ Sức Khỏe trên Drive. Nhập mật khẩu hoặc mã khôi phục để mở.'); return;
       }
       if (remote.snapshot && envelope && !syncMeta) {
-        setSyncStatus('Đã tìm thấy kho trên thiết bị và Drive. Hãy chọn rõ bản cần giữ.'); return;
+        setSyncStatus('Đã tìm thấy Sổ Sức Khỏe trên thiết bị và Drive. Hãy chọn rõ bản cần giữ.'); return;
       }
       if (!remote.snapshot && envelope) {
-        setSyncStatus('Drive chưa có kho. Chọn “Tải bản trên thiết bị lên” để bắt đầu.'); return;
+        setSyncStatus('Drive chưa có Sổ Sức Khỏe. Chọn “Tải bản trên thiết bị lên” để bắt đầu.'); return;
       }
       setSyncStatus(remote.snapshot ? 'Đã kết nối Google Drive' : 'Drive sẵn sàng');
     } catch (caught) { setSyncStatus('Kết nối thất bại'); setSyncError(caught instanceof Error ? caught.message : 'Không kết nối được Google Drive.'); }
@@ -213,13 +223,13 @@ export default function App() {
         const info = await inspectDrive(); next.pointerId = info.pointerId ?? ''; setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); return;
       }
       if (!syncMeta) {
-        setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Hai kho đã tồn tại. Chọn bản cần giữ để tiếp tục.'); return;
+        setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Hai bản Sổ Sức Khỏe đã tồn tại. Chọn bản cần giữ để tiếp tục.'); return;
       }
       const localChanged = localHash !== syncMeta.envelopeHash;
       const remoteChanged = remote.pointer!.revision !== syncMeta.revision;
       const decision = decideSync(localChanged, remoteChanged);
       if (force === 'remote' || (decision === 'download' && force !== 'local')) {
-        if (!dataKey) { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Bản Drive mới hơn. Mở kho để chọn dùng bản Drive.'); return; }
+        if (!dataKey) { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Bản Drive mới hơn. Mở Sổ để chọn dùng bản Drive.'); return; }
         try { await unlockPayloadWithKey(remote.snapshot, dataKey); } catch { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Bản Drive dùng khóa khác. Hãy đăng xuất và khôi phục bản Drive bằng mật khẩu.'); return; }
       }
       if (force === 'remote' || decision === 'download') {
@@ -252,7 +262,7 @@ export default function App() {
     const unlocked = await unlockVault(driveRestore, secret, method);
     await saveVaultEnvelope(driveRestore); setEnvelope(driveRestore); setData(unlocked.data); setDataKey(unlocked.dataKey); setMode('app');
     const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', revision: remotePointer.revision, envelopeUpdatedAt: driveRestore.updatedAt, envelopeHash: await hashText(JSON.stringify(driveRestore)), lastSyncedAt: new Date().toISOString() };
-    setSyncMeta(next); await saveSyncMetadata(next); setDriveRestore(null); setSyncStatus('Đã khôi phục và đồng bộ kho từ Drive');
+    setSyncMeta(next); await saveSyncMetadata(next); setDriveRestore(null); setSyncStatus('Đã khôi phục và đồng bộ Sổ Sức Khỏe từ Drive');
   }
 
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
@@ -278,7 +288,7 @@ export default function App() {
       setRecoveryConfirmed(false);
       setMode('recoveryCode');
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'Không tạo được kho mã hóa.');
+      setError(caught instanceof Error ? caught.message : 'Không tạo được Sổ Sức Khỏe mã hóa.');
     } finally {
       setBusy(false);
     }
@@ -321,7 +331,7 @@ export default function App() {
     setData(restored.data);
     setDataKey(restored.dataKey);
     setMode('app');
-    setNotice('Đã khôi phục kho dữ liệu từ file sao lưu mã hóa.');
+    setNotice('Đã khôi phục Sổ Sức Khỏe từ file sao lưu mã hóa.');
   }
 
   if (mode === 'loading') return <main className="auth-shell"><section className="auth-card">Đang mở Sổ Sức Khỏe Tự Quản…</section></main>;
@@ -332,14 +342,14 @@ export default function App() {
         <section className="auth-card">
           <div className="brand-mark">♥</div>
           <p className="eyebrow">Sổ Sức Khỏe Tự Quản</p>
-          <h1>Tổ Ấm Tin Cậy</h1>
+          <h1>Sổ Sức Khỏe Gia Đình</h1>
           <p>Hồ sơ sức khỏe được mã hóa và lưu trên thiết bị của gia đình bạn.</p>
           <div className="welcome-choices">
             <button className="primary" onClick={() => { setError(''); setMode(envelope ? 'unlock' : 'create'); }}>
-              <strong>{envelope ? 'Mở kho trên thiết bị' : 'Tôi dùng lần đầu'}</strong><span>{envelope ? 'Mở kho hồ sơ đang lưu trên thiết bị này' : 'Tạo kho hồ sơ mã hóa mới'}</span>
+              <strong>{envelope ? 'Mở Sổ Sức Khỏe Gia Đình' : 'Tôi dùng lần đầu'}</strong><span>{envelope ? 'Mở Sổ Sức Khỏe đang lưu trên thiết bị này' : 'Tạo Sổ Sức Khỏe Gia Đình'}</span>
             </button>
             <button onClick={() => { setError(''); setSyncError(''); setMode('restore'); }}>
-              <strong>Tôi đã có kho hồ sơ</strong><span>Khôi phục từ file sao lưu hoặc Google Drive</span>
+              <strong>Tôi đã có Sổ Sức Khỏe</strong><span>Khôi phục từ file sao lưu hoặc Google Drive</span>
             </button>
           </div>
           <div className="divider"><span>hoặc</span></div>
@@ -357,7 +367,7 @@ export default function App() {
           <p className="eyebrow">Sổ Sức Khỏe Tự Quản</p>
           {mode === 'create' && (
             <>
-              <h1>Tạo kho hồ sơ mã hóa</h1>
+              <h1>Tạo Sổ Sức Khỏe Gia Đình</h1>
               <p>Dữ liệu được mã hóa ngay trên thiết bị bằng mật khẩu chính của bạn. Không có máy chủ trung tâm giữ bệnh án.</p>
               <p className="warning">Quên cả mật khẩu lẫn mã khôi phục thì không ai mở lại được dữ liệu.</p>
               <form onSubmit={handleCreate} className="form-stack">
@@ -366,15 +376,15 @@ export default function App() {
                 <label>Bạn là ai trong gia đình?
                   <select name="role" defaultValue="Cha">{ROLES.map((role) => <option key={role}>{role}</option>)}</select>
                 </label>
-                <label>Họ tên của bạn<input name="ownerName" autoComplete="name" required /></label>
+                <label>Họ tên chủ hộ<input name="ownerName" autoComplete="name" required /></label>
                 {error && <p className="error" role="alert">{error}</p>}
-                <button className="primary" disabled={busy}>{busy ? 'Đang tạo kho…' : 'Tạo kho mã hóa'}</button>
+                <button className="primary" disabled={busy}>{busy ? 'Đang tạo Sổ…' : 'Tạo Sổ Sức Khỏe Gia Đình'}</button>
               </form>
             </>
           )}
           {mode === 'unlock' && (
             <>
-              <h1>Mở kho hồ sơ</h1>
+              <h1>Mở Sổ Sức Khỏe Gia Đình</h1>
               <p>Nhập mật khẩu chính hoặc mã khôi phục để mở dữ liệu trên thiết bị này.</p>
               <form onSubmit={handleUnlock} className="form-stack">
                 <label>Cách mở khóa
@@ -385,18 +395,18 @@ export default function App() {
                 </label>
                 <label>Mật khẩu hoặc mã khôi phục<input name="secret" type="password" autoComplete="current-password" required /></label>
                 {error && <p className="error" role="alert">{error}</p>}
-                <button className="primary" disabled={busy}>{busy ? 'Đang mở…' : 'Mở kho'}</button>
+                <button className="primary" disabled={busy}>{busy ? 'Đang mở…' : 'Mở Sổ Sức Khỏe Gia Đình'}</button>
               </form>
             </>
           )}
           {mode === 'recoveryCode' && (
             <>
               <h1>Cất mã khôi phục</h1>
-              <p>Mã này chỉ hiện một lần ở bước tạo kho. Hãy in ra giấy hoặc lưu trong trình quản lý mật khẩu, tách khỏi thiết bị.</p>
+              <p>Mã này chỉ hiện một lần khi tạo Sổ. Hãy in ra giấy hoặc lưu trong trình quản lý mật khẩu, tách khỏi thiết bị.</p>
               <output className="recovery-code">{pendingRecovery}</output>
               <div className="button-row">
                 <button onClick={() => navigator.clipboard.writeText(pendingRecovery)}>Sao chép mã</button>
-                <button onClick={() => downloadText('ma-khoi-phuc-so-suc-khoe-tu-quan.txt', `Sổ Sức Khỏe Tự Quản\nMã khôi phục: ${pendingRecovery}\nGiữ mã này ở nơi an toàn. Ai có mã đều có thể mở kho dữ liệu.`)}>Tải file .txt</button>
+                <button onClick={() => downloadText('ma-khoi-phuc-so-suc-khoe-tu-quan.txt', `Sổ Sức Khỏe Tự Quản\nMã khôi phục: ${pendingRecovery}\nGiữ mã này ở nơi an toàn. Ai có mã đều có thể mở Sổ Sức Khỏe.`)}>Tải file .txt</button>
               </div>
               <label className="check-row">
                 <input type="checkbox" checked={recoveryConfirmed} onChange={(event) => setRecoveryConfirmed(event.target.checked)} />
@@ -414,7 +424,7 @@ export default function App() {
               <RestoreBox onRestore={handleRestore} />
             </>
           )}
-          {mode === 'restore' && <><h1>Khôi phục kho hồ sơ</h1><p>Chọn file sao lưu mã hóa hoặc kết nối Drive rồi mở bản mã hóa bằng mật khẩu chính hoặc mã khôi phục.</p><DriveRestoreBox onConnect={connectGoogleDrive} envelope={driveRestore ?? remoteEnvelope} error={syncError} onRestore={handleDriveRestore} status={syncStatus} /><RestoreBox onRestore={handleRestore} initiallyOpen /></>}
+          {mode === 'restore' && <><h1>Khôi phục Sổ Sức Khỏe</h1><p>Chọn file sao lưu mã hóa hoặc kết nối Drive rồi mở bản mã hóa bằng mật khẩu chính hoặc mã khôi phục.</p><DriveRestoreBox onConnect={connectGoogleDrive} envelope={driveRestore ?? remoteEnvelope} error={syncError} onRestore={handleDriveRestore} status={syncStatus} /><RestoreBox onRestore={handleRestore} initiallyOpen /></>}
           <button className="back-button" onClick={() => { setError(''); setMode('welcome'); }}>Quay lại lựa chọn ban đầu</button>
         </section>
       </main>
@@ -423,14 +433,14 @@ export default function App() {
 
   if (!data) return null;
   const isSample = mode === 'sample';
-  const upcoming = collectReminders(data).filter((item) => {
+  const upcoming = upcomingAppointments(data).filter((item) => {
     const days = daysUntil(item.date);
     return days !== null && days >= 0 && days <= 7;
   });
   const selectedMember = data.members.find((member) => member.id === selectedMemberId) ?? data.members[0];
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell text-${data.settings.fontSize ?? 'normal'}`}>
       <header className="topbar">
         <div>
           <strong>Sổ Sức Khỏe Tự Quản</strong>
@@ -438,16 +448,19 @@ export default function App() {
         </div>
         <button onClick={lock}>{isSample ? 'Thoát chế độ mẫu' : 'Khóa ngay'}</button>
       </header>
-      {isSample && <div className="sample-banner">ĐANG XEM DỮ LIỆU MẪU — thay đổi chỉ nằm trong phiên này, không ghi vào kho thật. Không nhập hồ sơ thật tại đây.</div>}
+      {isSample && <div className="sample-banner">ĐANG XEM DỮ LIỆU MẪU — thay đổi chỉ nằm trong phiên này, không ghi vào Sổ thật. Không nhập hồ sơ thật tại đây.</div>}
       {notice && <div className="notice">{notice}<button aria-label="Đóng thông báo" onClick={() => setNotice('')}>×</button></div>}
+      {showBackupReminder && envelope && !isSample && <div className="modal-backdrop" role="presentation"><section className="backup-modal" role="dialog" aria-modal="true" aria-labelledby="backup-reminder-title"><div className="backup-icon" aria-hidden="true">↓</div><p className="backup-kicker">Đã đến hạn sao lưu</p><h2 id="backup-reminder-title">Nhắc sao lưu định kỳ</h2><p>{data.settings.lastBackupAt ? `Đã một tuần kể từ lần sao lưu gần nhất (${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}). ` : ''}Sao lưu ngay để giữ bản sao mới nhất của Sổ Sức Khỏe.</p><div className="button-row"><button onClick={() => { const now = new Date().toISOString(); void persistData({ ...data, settings: { ...data.settings, lastBackupReminderAt: now } }); setShowBackupReminder(false); }}>Bỏ qua</button><button className="backup-primary" onClick={() => { downloadText(`so-suc-khoe-tu-quan-sao-luu-${todayIso()}.json`, JSON.stringify(makeBackup(envelope), null, 2), 'application/json;charset=utf-8'); const now = new Date().toISOString(); void persistData({ ...data, settings: { ...data.settings, lastBackupAt: now, lastBackupReminderAt: now } }); setShowBackupReminder(false); setNotice('Đã sao lưu dữ liệu.'); }}>Sao lưu ngay</button></div></section></div>}
       <main className="content">
         {view === 'dashboard' && (
           <Dashboard
             data={data}
             upcomingCount={upcoming.length}
+            onChange={persistData}
             onOpenMembers={() => setView('members')}
             onOpenDocuments={() => setView('documents')}
             onOpenDocument={(id) => { setSelectedDocumentId(id); setView('documents'); }}
+            googleAccountHint={googleAccountHint}
           />
         )}
         {view === 'members' && (
@@ -458,9 +471,7 @@ export default function App() {
             onChange={persistData}
           />
         )}
-        {view === 'documents' && <DocumentsView data={data} onChange={persistData} dataKey={dataKey} selectedDocumentId={selectedDocumentId} onSelectedDocumentChange={setSelectedDocumentId} />}
-        {view === 'reminders' && <RemindersView data={data} onOpenMembers={() => setView('members')} />}
-        {view === 'ai' && <AiView data={data} />}
+        {(view === 'documents' || view === 'add') && <DocumentsView data={data} onChange={persistData} dataKey={dataKey} selectedDocumentId={selectedDocumentId} onSelectedDocumentChange={setSelectedDocumentId} initialAdd={view === 'add'} />}
         {view === 'settings' && (
           <SettingsView
             data={data}
@@ -484,19 +495,19 @@ export default function App() {
             conflict={Boolean(remoteEnvelope)}
             driveRestore={driveRestore}
             onDriveRestore={handleDriveRestore}
+            googleAccountHint={googleAccountHint}
           />
         )}
       </main>
       <nav className="bottom-nav" aria-label="Điều hướng chính">
         {([
           ['dashboard', '⌂', 'Tổng quan'],
-          ['members', '◎', 'Thành viên'],
           ['documents', '▤', 'Hồ sơ'],
-          ['reminders', '◷', 'Nhắc lịch'],
-          ['ai', '✦', 'AI'],
+          ['add', '+', 'Thêm'],
+          ['members', '◎', 'Thành viên'],
           ['settings', '⚙', 'Cài đặt'],
         ] as [View, string, string][]).map(([key, icon, label]) => (
-          <button key={key} className={view === key ? 'active' : ''} onClick={() => setView(key)}>
+          <button key={label} className={view === key ? 'active' : ''} onClick={() => setView(key)}>
             <span>{icon}</span>{label}
           </button>
         ))}
@@ -521,7 +532,7 @@ function RestoreBox({ onRestore, initiallyOpen = false }: { onRestore: (file: Fi
   }
   return (
     <details className="restore-box" open={initiallyOpen}>
-      <summary>Khôi phục từ file sao lưu mã hóa</summary>
+      <summary>Khôi Phục Dữ Liệu</summary>
       <form onSubmit={submit} className="form-stack">
         <label>File sao lưu<input name="backup" type="file" accept="application/json,.json" /></label>
         <label>Cách mở file
@@ -529,7 +540,7 @@ function RestoreBox({ onRestore, initiallyOpen = false }: { onRestore: (file: Fi
         </label>
         <label>Mật khẩu hoặc mã khôi phục<input name="secret" type="password" required /></label>
         {message && <p className="error">{message}</p>}
-        <button>Khôi phục kho</button>
+        <button>Khôi Phục Dữ Liệu</button>
       </form>
     </details>
   );
@@ -537,13 +548,15 @@ function RestoreBox({ onRestore, initiallyOpen = false }: { onRestore: (file: Fi
 
 function DriveRestoreBox({ onConnect, envelope, error, status, onRestore }: { onConnect: () => Promise<void>; envelope: VaultEnvelope | null; error: string; status: string; onRestore: (secret: string, method: 'password' | 'recovery') => Promise<void> }) {
   const [secret, setSecret] = useState(''); const [method, setMethod] = useState<'password' | 'recovery'>('password'); const [message, setMessage] = useState(''); const [busy, setBusy] = useState(false);
-  async function submit(event: FormEvent) { event.preventDefault(); setBusy(true); setMessage(''); try { await onRestore(secret, method); } catch { setMessage('Không mở được kho Drive. Hãy kiểm tra mật khẩu hoặc mã khôi phục.'); } finally { setBusy(false); } }
-  return <section className="restore-box"><h2>Khôi phục từ Google Drive</h2><p>{status}</p>{!envelope ? <button type="button" onClick={() => void onConnect()}>Kết nối Google Drive</button> : <form className="form-stack" onSubmit={submit}><label>Cách mở khóa<select value={method} onChange={(e) => setMethod(e.target.value as 'password' | 'recovery')}><option value="password">Mật khẩu chính</option><option value="recovery">Mã khôi phục</option></select></label><label>Mật khẩu hoặc mã khôi phục<input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} required /></label>{message && <p className="error">{message}</p>}<button className="primary" disabled={busy}>{busy ? 'Đang mở kho…' : 'Mở và lưu kho trên thiết bị'}</button></form>}{error && <p className="error">{error}</p>}</section>;
+  async function submit(event: FormEvent) { event.preventDefault(); setBusy(true); setMessage(''); try { await onRestore(secret, method); } catch { setMessage('Không mở được Sổ Sức Khỏe trên Drive. Hãy kiểm tra mật khẩu hoặc mã khôi phục.'); } finally { setBusy(false); } }
+  return <section className="restore-box"><h2>Khôi phục từ Google Drive</h2><p>{status}</p>{!envelope ? <button type="button" onClick={() => void onConnect()}>Kết nối Google Drive</button> : <form className="form-stack" onSubmit={submit}><label>Cách mở khóa<select value={method} onChange={(e) => setMethod(e.target.value as 'password' | 'recovery')}><option value="password">Mật khẩu chính</option><option value="recovery">Mã khôi phục</option></select></label><label>Mật khẩu hoặc mã khôi phục<input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} required /></label>{message && <p className="error">{message}</p>}<button className="primary" disabled={busy}>{busy ? 'Đang mở Sổ…' : 'Mở và lưu Sổ trên thiết bị'}</button></form>}{error && <p className="error">{error}</p>}</section>;
 }
 
-function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpenDocument }: {
+function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpenDocument, onChange, googleAccountHint }: {
   data: AppData;
   upcomingCount: number;
+  onChange: (data: AppData) => Promise<void>;
+  googleAccountHint: string | null;
   onOpenMembers: () => void;
   onOpenDocuments: () => void;
   onOpenDocument: (id: string) => void;
@@ -552,7 +565,7 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpen
   return (
     <section className="page">
       <DateBar />
-      {data.members.some((member) => member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi') && <div className="warning"><strong>Hãy cập nhật họ tên chủ tài khoản.</strong><p>Tên chủ tài khoản đang ở giá trị mặc định “Tôi”. Mở Thành viên để nhập họ tên thật.</p><button onClick={onOpenMembers}>Cập nhật họ tên</button></div>}
+      {data.members.some((member) => member.isOwner && member.name.trim().toLocaleLowerCase('vi') === 'tôi') && <div className="warning"><strong>Hãy cập nhật họ tên chủ hộ.</strong><p>Tên chủ hộ đang ở giá trị mặc định “Tôi”. Mở Thành viên để nhập họ tên thật.</p><button onClick={onOpenMembers}>Cập nhật họ tên</button></div>}
       {data.settings.showFamilyPhoto && (
         <div className="family-photo">
           {data.settings.familyPhotoDataUrl
@@ -568,6 +581,7 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpen
           <div><strong>{needsReview}</strong><span>Cần xem lại</span></div>
         </div>
       </div>
+      <Appointments data={data} onChange={onChange} onOpenDocument={onOpenDocument} googleAccountHint={googleAccountHint} />
       <div className="section-heading"><h2>Thành viên</h2><button onClick={onOpenMembers}>Quản lý</button></div>
       <div className="member-strip">
         {data.members.map((member) => (
@@ -585,6 +599,83 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpen
         ))}
     </section>
   );
+}
+
+function CalendarSyncPanel({ data, onChange, googleAccountHint }: {
+  data: AppData;
+  onChange: (data: AppData) => Promise<void>;
+  googleAccountHint: string | null;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+  const mode = data.settings.calendarSync ?? 'none';
+  async function updateSettings(patch: Partial<AppData['settings']>) {
+    await onChange({ ...data, settings: { ...data.settings, ...patch } });
+  }
+  async function syncNow() {
+    setBusy(true); setMessage(''); setError('');
+    try {
+      if (mode === 'device') {
+        downloadText(`lich-hen-${todayIso()}.ics`, appointmentsIcs(data, data.settings.hideCalendarDetails !== false), 'text/calendar;charset=utf-8');
+        setMessage('Đã tạo file lịch. Mở file để thêm vào lịch thiết bị.');
+      } else if (mode === 'google') {
+        const result = await syncGoogleCalendar(data, googleAccountHint ?? undefined);
+        await updateSettings({ googleCalendarId: result.calendarId, googleCalendarSyncedAt: new Date().toISOString() });
+        setMessage(`Đã đồng bộ ${result.synced} lịch hẹn lên Google Lịch.`);
+      }
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Không đồng bộ được lịch.');
+    } finally { setBusy(false); }
+  }
+  return <div className="form-stack">
+    <label>Đồng bộ lịch<select value={mode} onChange={(event) => void updateSettings({ calendarSync: event.target.value as 'none' | 'google' | 'device' })}><option value="none">Không đồng bộ</option><option value="google">Google Lịch</option><option value="device">Lịch thiết bị</option></select></label>
+    <ToggleRow label="Ẩn nội dung sức khỏe trên lịch" checked={data.settings.hideCalendarDetails !== false} onChange={(checked) => void updateSettings({ hideCalendarDetails: checked })} />
+    {mode !== 'none' && <button type="button" className="primary" disabled={busy} onClick={() => void syncNow()}>{busy ? 'Đang đồng bộ…' : mode === 'google' ? 'Đồng bộ Google Lịch ngay' : 'Tải file lịch thiết bị'}</button>}
+    {data.settings.googleCalendarSyncedAt && mode === 'google' && <small>Đồng bộ gần nhất: {new Date(data.settings.googleCalendarSyncedAt).toLocaleString('vi-VN')}</small>}
+    {message && <p className="info-box" role="status">{message}</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
+function Appointments({ data, onChange, onOpenDocument, googleAccountHint }: {
+  data: AppData;
+  onChange: (data: AppData) => Promise<void>;
+  onOpenDocument: (id: string) => void;
+  googleAccountHint: string | null;
+}) {
+  const [editing, setEditing] = useState<ManualReminder | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [showSync, setShowSync] = useState(false);
+  const [active, setActive] = useState(0);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const items = upcomingAppointments(data).filter((item) => (daysUntil(item.date) ?? -1) >= 0);
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); const form = new FormData(event.currentTarget);
+    const reminder: ManualReminder = { id: editing?.id ?? makeId(), memberId: String(form.get('memberId') ?? ''), kind: String(form.get('kind')) as ManualReminder['kind'],
+      title: String(form.get('title') ?? '').trim(), date: String(form.get('date') ?? ''), time: String(form.get('time') ?? '') || undefined,
+      location: String(form.get('location') ?? '').trim() || undefined, remindBeforeMinutes: Number(form.get('remind')) || undefined };
+    await onChange({ ...data, reminders: [...(data.reminders ?? []).filter((item) => item.id !== reminder.id), reminder] }); setEditing(null); setAdding(false);
+  }
+  function goTo(index: number) {
+    const next = Math.max(0, Math.min(index, items.length - 1));
+    setActive(next);
+    trackRef.current?.children[next]?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'start' });
+  }
+  return <section className="appointments">
+    <div className="section-heading"><h2>Lịch hẹn sắp tới</h2><div className="button-row"><button className="primary" onClick={() => { setEditing(null); setAdding(true); }}>Tạo lịch nhắc</button><button onClick={() => setShowSync((value) => !value)} aria-expanded={showSync}>Đồng bộ lịch{(data.settings.calendarSync ?? 'none') !== 'none' ? ' ●' : ''}</button></div></div>
+    {showSync && <section className="card"><CalendarSyncPanel data={data} onChange={onChange} googleAccountHint={googleAccountHint} /></section>}
+    <div className="appointment-track" ref={trackRef} onScroll={(event) => {
+      const track = event.currentTarget;
+      const first = track.children[0] as HTMLElement | undefined;
+      if (first) setActive(Math.round(track.scrollLeft / (first.offsetWidth + 13)));
+    }}>{items.length ? items.map((item) => { const days = daysUntil(item.date) ?? 0; const member = data.members.find((m) => m.id === item.memberId)?.name ?? 'Gia đình'; const manual = (data.reminders ?? []).find((r) => r.id === item.id);
+      const kindLabel = manual?.kind === 'vaccination' ? 'TIÊM CHỦNG' : manual?.kind === 'other' ? 'LỊCH HẸN' : 'TÁI KHÁM SẮP TỚI';
+      return <article className="appointment-card" key={item.id}><span className="countdown">{days === 0 ? 'Hôm nay' : `${days} ngày nữa`}</span><small className="appointment-kind">▦ {kindLabel}</small><strong className="appointment-line">{member} · {formatDate(item.date)}{item.time ? ` · ${item.time}` : ''}</strong>{manual && manual.title !== kindLabel && <div>{manual.title}</div>}{item.detail && <small>{item.detail}</small>}<div className="button-row">{manual ? <><button onClick={() => { setEditing(manual); setAdding(true); }}>Sửa lịch nhắc</button><button onClick={() => void onChange({ ...data, reminders: (data.reminders ?? []).filter((r) => r.id !== manual.id) })}>Xóa</button></> : <button onClick={() => onOpenDocument(item.id.replace(/^doc-/, ''))}>Xem hồ sơ</button>}</div></article>;
+    }) : <p className="empty">Chưa có lịch hẹn sắp tới.</p>}</div>
+    {items.length > 1 && <div className="appointment-controls"><button aria-label="Lịch hẹn trước" disabled={active === 0} onClick={() => goTo(active - 1)}>‹</button><span>{items.map((item, index) => <button key={item.id} aria-label={`Lịch hẹn ${index + 1}`} className={index === active ? 'dot active' : 'dot'} onClick={() => goTo(index)} />)}</span><button aria-label="Lịch hẹn sau" disabled={active >= items.length - 1} onClick={() => goTo(active + 1)}>›</button></div>}
+    {adding && <form className="card form-stack" onSubmit={(event) => void save(event)}><div className="section-heading"><h3>{editing ? 'Sửa lịch nhắc' : 'Tạo lịch nhắc'}</h3><button type="button" onClick={() => setAdding(false)}>Đóng</button></div><label>Loại hẹn<select name="kind" defaultValue={editing?.kind ?? 'follow-up'}><option value="follow-up">Tái khám</option><option value="vaccination">Tiêm chủng</option><option value="other">Khác</option></select></label><label>Thành viên<select name="memberId" defaultValue={editing?.memberId ?? data.members[0]?.id}>{data.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</select></label><label>Nội dung<input name="title" defaultValue={editing?.title} required /></label><label>Ngày<input name="date" type="date" defaultValue={editing?.date} required /></label><label>Giờ tùy chọn<input name="time" type="time" defaultValue={editing?.time} /></label><label>Địa điểm<input name="location" defaultValue={editing?.location} /></label><label>Nhắc trước<select name="remind" defaultValue={editing?.remindBeforeMinutes ?? 1440}><option value="0">Không</option><option value="60">1 giờ</option><option value="1440">1 ngày</option><option value="10080">1 tuần</option></select></label><button className="primary">Lưu lịch nhắc</button></form>}
+  </section>;
 }
 
 function DocumentCard({ doc, member, onOpen }: { doc: HealthDocument; member?: Member; onOpen: () => void }) {
@@ -650,7 +741,7 @@ function MembersView({ data, selected, onSelect, onChange }: {
   return (
     <section className="page">
       <div className="page-title"><div><p className="eyebrow">Gia đình</p><h1>Thành viên</h1></div><button className="primary" onClick={() => { setAdding(true); setEditing(null); }}>Thêm thành viên</button></div>
-      {needsOwnerName && <div className="warning"><strong>Hãy cập nhật họ tên chủ tài khoản.</strong><p>Hồ sơ hiện đang dùng tên mặc định “Tôi”. Chọn chủ tài khoản bên dưới, nhấn “Sửa thông tin” và nhập họ tên để danh sách hồ sơ hiển thị chính xác.</p></div>}
+      {needsOwnerName && <div className="warning"><strong>Hãy cập nhật họ tên chủ hộ.</strong><p>Hồ sơ hiện đang dùng tên mặc định “Tôi”. Chọn chủ hộ bên dưới, nhấn “Sửa thông tin” và nhập họ tên để danh sách hồ sơ hiển thị chính xác.</p></div>}
       <div className="member-list">
         {data.members.map((member) => (
           <button key={member.id} className={`member-row ${selected?.id === member.id ? 'selected' : ''}`} onClick={() => onSelect(member.id)}>
@@ -672,7 +763,7 @@ function MembersView({ data, selected, onSelect, onChange }: {
         <article className="card member-detail">
           <div className="member-detail-head">
             <Avatar member={selected} large />
-            <div><h2>{selected.isOwner && selected.name.trim().toLocaleLowerCase('vi') === 'tôi' ? selected.role : selected.name}</h2><p>{selected.role}{selected.isOwner ? ' · Chủ tài khoản' : ''}</p><p>{selected.dateOfBirth ? `Sinh ngày ${formatDate(selected.dateOfBirth)}` : 'Chưa nhập ngày sinh'}</p></div>
+            <div><h2>{selected.isOwner && selected.name.trim().toLocaleLowerCase('vi') === 'tôi' ? selected.role : selected.name}</h2><p>{selected.role}{selected.isOwner ? ' · Chủ hộ' : ''}</p><p>{selected.dateOfBirth ? `Sinh ngày ${formatDate(selected.dateOfBirth)}` : 'Chưa nhập ngày sinh'}</p></div>
           </div>
           <div className="button-row">
             <button onClick={() => { setEditing(selected); setAdding(false); }}>Sửa thông tin</button>
@@ -738,9 +829,9 @@ function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member
   );
 }
 
-function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelectedDocumentChange }: { data: AppData; onChange: (data: AppData) => Promise<void>; dataKey: CryptoKey | null; selectedDocumentId: string; onSelectedDocumentChange: (id: string) => void }) {
+function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelectedDocumentChange, initialAdd = false }: { data: AppData; onChange: (data: AppData) => Promise<void>; dataKey: CryptoKey | null; selectedDocumentId: string; onSelectedDocumentChange: (id: string) => void; initialAdd?: boolean }) {
   const selectedDocument = data.documents.find((doc) => doc.id === selectedDocumentId);
-  const [showForm, setShowForm] = useState(false);
+  const [showForm, setShowForm] = useState(initialAdd);
   const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
   const [attachment, setAttachment] = useState<File | null>(null);
   const [ocrText, setOcrText] = useState('');
@@ -856,7 +947,7 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
       {selectedDocument && <DocumentDetail doc={selectedDocument} member={data.members.find((member) => member.id === selectedDocument.memberId)} onClose={() => onSelectedDocumentChange('')} onDelete={() => { void onChange({ ...data, documents: data.documents.filter((item) => item.id !== selectedDocument.id) }); onSelectedDocumentChange(''); }} onAttachment={(open) => {
         const doc = selectedDocument;
         const preview = open ? window.open('', '_blank') : null;
-        void (async () => { try { if (!dataKey) throw new Error('Kho chưa mở khóa.'); const bytes = await getAttachmentBytes(doc, dataKey); const inlineMime = doc.attachmentDataUrl?.match(/^data:([^;,]+)/)?.[1]; const blob = new Blob([bytes.slice().buffer], { type: doc.attachmentRef?.mimeType ?? inlineMime ?? 'application/octet-stream' }); const url = URL.createObjectURL(blob); if (open && preview) preview.location.href = url; else { preview?.close(); const link = document.createElement('a'); link.href = url; link.download = doc.attachmentName ?? 'chung-tu'; link.click(); } window.setTimeout(() => URL.revokeObjectURL(url), 60_000); } catch (caught) { preview?.close(); window.alert(caught instanceof Error ? caught.message : 'Không mở được chứng từ.'); } })();
+        void (async () => { try { if (!dataKey) throw new Error('Sổ Sức Khỏe chưa mở khóa.'); const bytes = await getAttachmentBytes(doc, dataKey); const inlineMime = doc.attachmentDataUrl?.match(/^data:([^;,]+)/)?.[1]; const blob = new Blob([bytes.slice().buffer], { type: doc.attachmentRef?.mimeType ?? inlineMime ?? 'application/octet-stream' }); const url = URL.createObjectURL(blob); if (open && preview) preview.location.href = url; else { preview?.close(); const link = document.createElement('a'); link.href = url; link.download = doc.attachmentName ?? 'chung-tu'; link.click(); } window.setTimeout(() => URL.revokeObjectURL(url), 60_000); } catch (caught) { preview?.close(); window.alert(caught instanceof Error ? caught.message : 'Không mở được chứng từ.'); } })();
       }} />}
     </section>
   );
@@ -935,7 +1026,7 @@ function AiView({ data }: { data: AppData }) {
   );
 }
 
-function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore }: {
+function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore, googleAccountHint }: {
   data: AppData;
   isSample: boolean;
   envelope: VaultEnvelope | null;
@@ -948,6 +1039,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   onConnect: () => Promise<void>; onSync: () => Promise<void>; onDisconnect: () => Promise<void>;
   onUseRemote: () => Promise<void>; onKeepLocal: () => Promise<void>; conflict: boolean;
   driveRestore: VaultEnvelope | null; onDriveRestore: (secret: string, method: 'password' | 'recovery') => Promise<void>;
+  googleAccountHint: string | null;
 }) {
   const [message, setMessage] = useState('');
   const [geminiKeyDraft, setGeminiKeyDraft] = useState(data.settings.geminiApiKey ?? '');
@@ -987,6 +1079,7 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
       <p className="eyebrow">Tùy chọn</p><h1>Cài đặt</h1>
       {message && <p className="info-box">{message}</p>}
       <SettingsGroup title="Hiển thị">
+        <label>Cỡ chữ<select value={data.settings.fontSize ?? 'normal'} onChange={(event) => updateSettings({ fontSize: event.target.value as 'normal' | 'large' | 'xlarge' })}><option value="normal">Bình thường</option><option value="large">Lớn</option><option value="xlarge">Rất lớn</option></select></label>
         <div className="switch-row">
           <div><strong>Ảnh gia đình ở đầu trang</strong><span>{data.settings.showFamilyPhoto ? 'Đang bật' : 'Đang tắt'}</span></div>
           <label className="switch"><input type="checkbox" checked={data.settings.showFamilyPhoto} onChange={(event) => updateSettings({ showFamilyPhoto: event.target.checked })} /><span /></label>
@@ -1003,15 +1096,16 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
       <SettingsGroup title="AI đọc chứng từ">
         <p>Gemini là tùy chọn. Tệp chỉ được gửi khi bạn xác nhận riêng trong biểu mẫu chứng từ. Dữ liệu y tế có thể được xử lý theo điều khoản tài khoản Google; free tier có thể dùng dữ liệu để cải thiện sản phẩm và con người xem xét. Khuyến nghị dùng dự án API trả phí cho hồ sơ y tế.</p>
         <p><a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">Tạo API key trong Google AI Studio</a></p>
-        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void updateSettings({ geminiApiKey: geminiKeyDraft.trim(), geminiModel: geminiModelDraft.trim() || DEFAULT_GEMINI_MODEL }).then(() => setMessage('Đã lưu cài đặt Gemini trong kho mã hóa.')); }}>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void updateSettings({ geminiApiKey: geminiKeyDraft.trim(), geminiModel: geminiModelDraft.trim() || DEFAULT_GEMINI_MODEL }).then(() => setMessage('Đã lưu cài đặt Gemini trong Sổ Sức Khỏe mã hóa.')); }}>
           <label>Gemini API key<input type="password" autoComplete="new-password" value={geminiKeyDraft} onChange={(event) => setGeminiKeyDraft(event.target.value)} placeholder="Dán API key của bạn" /></label>
           <label>Tên model<input value={geminiModelDraft} onChange={(event) => setGeminiModelDraft(event.target.value)} placeholder={DEFAULT_GEMINI_MODEL} /></label>
-          <div className="button-row"><button type="submit">Lưu cài đặt AI</button><button type="button" disabled={!data.settings.geminiApiKey && !geminiKeyDraft} onClick={() => { setGeminiKeyDraft(''); void updateSettings({ geminiApiKey: '' }).then(() => setMessage('Đã xóa API key khỏi kho mã hóa.')); }}>Xóa API key đã lưu</button></div>
+          <div className="button-row"><button type="submit">Lưu cài đặt AI</button><button type="button" disabled={!data.settings.geminiApiKey && !geminiKeyDraft} onClick={() => { setGeminiKeyDraft(''); void updateSettings({ geminiApiKey: '' }).then(() => setMessage('Đã xóa API key khỏi Sổ Sức Khỏe mã hóa.')); }}>Xóa API key đã lưu</button></div>
         </form>
-        <small>Key được lưu trong payload AppData mã hóa của kho này. Không ghi key vào nhật ký ứng dụng.</small>
+        <small>Key được lưu trong dữ liệu mã hóa của Sổ này. Không ghi key vào nhật ký ứng dụng.</small>
       </SettingsGroup>
       <SettingsGroup title="Bảo mật & khóa">
-        <p>Kho tự khóa sau 5 phút không thao tác. Dữ liệu được mã hóa AES-GCM 256; mật khẩu được xử lý bằng PBKDF2-SHA256.</p>
+        <label>Tự khóa sau<select value={data.settings.autoLockMinutes ?? 5} onChange={(event) => updateSettings({ autoLockMinutes: Number(event.target.value) })}><option value="1">1 phút</option><option value="5">5 phút</option><option value="15">15 phút</option><option value="30">30 phút</option></select></label>
+        <ToggleRow label="Khóa khi tắt màn hình" checked={data.settings.lockOnHide !== false} onChange={(checked) => updateSettings({ lockOnHide: checked })} />
         {isSample ? <p className="warning">Chế độ mẫu không đổi mật khẩu và không ghi dữ liệu thật.</p> : (
           <form className="form-stack" onSubmit={submitPassword}>
             <label>Mật khẩu chính mới<input name="newPassword" type="password" autoComplete="new-password" required minLength={8} /></label>
@@ -1020,27 +1114,31 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
           </form>
         )}
       </SettingsGroup>
-      <SettingsGroup title="Sao lưu & dữ liệu">
+      <SettingsGroup title="Đồng bộ lịch">
+        <CalendarSyncPanel data={data} onChange={onChange} googleAccountHint={googleAccountHint} />
+      </SettingsGroup>
+      <SettingsGroup title="Sao Lưu - Khôi Phục">
+        <ToggleRow label="Nhắc Nhở Sao Lưu Định Kỳ" checked={data.settings.backupReminders !== false} onChange={(checked) => updateSettings({ backupReminders: checked })} />
         <div className="storage-options">
           <label><input type="radio" name="storage" checked={data.settings.storageProvider === 'local'} onChange={() => updateSettings({ storageProvider: 'local' })} /> Trên thiết bị này <small>Đang dùng IndexedDB mã hóa</small></label>
           <label className={!hasToken ? 'disabled-option' : ''}><input type="radio" name="storage" disabled={!hasToken} checked={data.settings.storageProvider === 'google-drive'} onChange={() => updateSettings({ storageProvider: 'google-drive' })} /> Google Drive <small>{hasToken ? 'Đã kết nối trong phiên này' : 'Kết nối bên dưới để bật'}</small></label>
           <label className="disabled-option"><input type="radio" disabled /> OneDrive <small>Chưa nối đồng bộ</small></label>
         </div>
-        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong><small>{pendingAttachments(data).length} chứng từ đang ở thiết bị/chờ tải lên</small>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>Snapshot chứa tham chiếu mã hóa; chứng từ được tải lên thành tệp mã hóa riêng trong attachments/.</small><small>Email tài khoản Google được lưu riêng trong metadata đồng bộ trên thiết bị để gợi ý kết nối im lặng, ngoài kho mã hóa.</small></div>
+        <div className="form-stack"><strong>Google Drive · {syncStatus}</strong><small>{pendingAttachments(data).length} chứng từ đang ở thiết bị/chờ tải lên</small>{syncMeta && <small>Lần đồng bộ gần nhất: {new Date(syncMeta.lastSyncedAt).toLocaleString('vi-VN')}</small>}{syncError && <p className="error" role="alert">{syncError}</p>}{!hasToken ? <button type="button" disabled={isSample || !envelope} onClick={() => void onConnect()}>Kết nối Google Drive</button> : <div className="button-row"><button type="button" onClick={() => void onSync()}>Đồng bộ ngay</button><button type="button" onClick={() => { void onDisconnect(); if (data.settings.storageProvider === 'google-drive') void updateSettings({ storageProvider: 'local' }); }}>Ngắt kết nối</button></div>}{conflict && <div className="warning"><p>Hai bản đã thay đổi. Hãy chọn rõ phiên bản cần giữ; bản Drive cũ vẫn được giữ làm snapshot.</p><div className="button-row"><button type="button" onClick={() => void onUseRemote()}>Dùng bản Drive</button><button type="button" onClick={() => void onKeepLocal()}>Giữ bản trên thiết bị thành phiên bản mới</button></div></div>}<small>Snapshot chứa tham chiếu mã hóa; chứng từ được tải lên thành tệp mã hóa riêng trong attachments/.</small><small>Email tài khoản Google được lưu riêng trong metadata đồng bộ trên thiết bị để gợi ý kết nối im lặng, ngoài Sổ mã hóa.</small></div>
         {conflict && driveRestore && <DriveRestoreBox onConnect={onConnect} envelope={driveRestore} error={syncError} status="Nhập thông tin mở khóa của bản Drive để lưu bản đó trên thiết bị." onRestore={onDriveRestore} />}
-        <p>File sao lưu chỉ chứa vault mã hóa. Sau khi chứng từ được chuyển thành blob riêng, hãy giữ Drive khả dụng để khôi phục và tải lại các chứng từ đó; bản sao lưu này không chứa blob riêng.</p>
-        <button className="primary" disabled={isSample || !envelope} onClick={exportBackup}>Xuất sao lưu mã hóa</button>
+        <p>Chứng từ đã tách riêng cần Google Drive để tải lại sau khôi phục.</p>
+        <button className="primary" disabled={isSample || !envelope} onClick={() => { exportBackup(); void updateSettings({ lastBackupAt: new Date().toISOString(), lastBackupReminderAt: new Date().toISOString() }); }}>Sao Lưu Dữ Liệu{data.settings.lastBackupAt ? ` · ${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}` : ''}</button>
         {!isSample && <RestoreBox onRestore={onRestore} />}
       </SettingsGroup>
       <SettingsGroup title="Thông báo">
         <ToggleRow label="Nhắc tái khám" checked={data.settings.remindFollowUps} onChange={(checked) => updateSettings({ remindFollowUps: checked })} />
         <ToggleRow label="Nhắc cân đo" checked={data.settings.remindGrowth} onChange={(checked) => updateSettings({ remindGrowth: checked })} />
-        <p>Nhắc lịch hiện trong ứng dụng. Thông báo đẩy khi đóng ứng dụng sẽ phụ thuộc bản PWA/APK/setup.exe ở mốc sau.</p>
+        <p>Nhắc lịch hiện trong ứng dụng.</p>
       </SettingsGroup>
       <SettingsGroup title="Thông tin">
-        <p><strong>Sổ Sức Khỏe Tự Quản 0.1.0</strong></p>
+        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.0</strong></p>
         <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
-        <p>Google Drive dùng thư mục nhìn thấy được và chỉ lưu snapshot mã hóa. OneDrive chưa kết nối.</p>
+        <p>OneDrive chưa kết nối.</p>
       </SettingsGroup>
     </section>
   );

@@ -1,4 +1,43 @@
-import type { GrowthFrequency, Member } from '../types';
+import type { AppData, AppSettings, GrowthFrequency, Member } from '../types';
+
+export function shouldRemindBackup(settings: AppSettings, now = Date.now()): boolean {
+  if (settings.backupReminders === false) return false;
+  const latest = Math.max(Date.parse(settings.lastBackupAt ?? '') || 0, Date.parse(settings.lastBackupReminderAt ?? '') || 0);
+  return now - latest >= 7 * 24 * 60 * 60 * 1000;
+}
+
+export function normalizeAppData(data: AppData): AppData {
+  return { ...data, reminders: data.reminders ?? [], settings: { ...data.settings,
+    fontSize: data.settings.fontSize ?? 'normal', autoLockMinutes: data.settings.autoLockMinutes ?? 5,
+    lockOnHide: data.settings.lockOnHide ?? true, backupReminders: data.settings.backupReminders ?? true,
+    calendarSync: data.settings.calendarSync ?? 'none', hideCalendarDetails: data.settings.hideCalendarDetails ?? true,
+  } };
+}
+
+export function upcomingAppointments(data: AppData) {
+  const manual = (data.reminders ?? []).map((item) => ({ id: item.id, memberId: item.memberId, date: item.date,
+    time: item.time, title: item.title, detail: item.location ?? '', kind: 'manual' as const }));
+  const followups = data.settings.remindFollowUps ? data.documents.filter((doc) => doc.followUpDate).map((doc) => ({
+    id: `doc-${doc.id}`, memberId: doc.memberId, date: doc.followUpDate, time: undefined, title: 'Tái khám', detail: doc.facility,
+    kind: 'follow-up' as const,
+  })) : [];
+  return [...followups, ...manual].sort((a, b) => `${a.date} ${a.time ?? ''}`.localeCompare(`${b.date} ${b.time ?? ''}`));
+}
+
+function icsEscape(value: string) { return value.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n'); }
+export function appointmentsIcs(data: AppData, hideDetails = true): string {
+  const events = upcomingAppointments(data).filter((item) => (daysUntil(item.date) ?? -1) >= 0).map((item) => {
+    const member = data.members.find((m) => m.id === item.memberId)?.name ?? 'Gia đình';
+    const start = item.date.replaceAll('-', '') + (item.time ? `T${item.time.replace(':', '')}00` : '');
+    const end = item.time ? `${item.date.replaceAll('-', '')}T${String(Number(item.time.slice(0,2))+1).padStart(2,'0')}${item.time.slice(3)}00` : undefined;
+    const summary = hideDetails ? 'Lịch hẹn gia đình' : `${item.title} · ${member}`;
+    const description = hideDetails ? '' : item.detail;
+    return ['BEGIN:VEVENT', `UID:${icsEscape(item.id)}@so-suc-khoe-tu-quan`, `DTSTAMP:${new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'')}`,
+      item.time ? `DTSTART:${start}` : `DTSTART;VALUE=DATE:${start}`, ...(end ? [`DTEND:${end}`] : []), `SUMMARY:${icsEscape(summary)}`,
+      ...(description ? [`DESCRIPTION:${icsEscape(description)}`] : []), 'END:VEVENT'].join('\r\n');
+  });
+  return ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//So Suc Khoe Tu Quan//VI','CALSCALE:GREGORIAN',...events,'END:VCALENDAR'].join('\r\n');
+}
 
 export function todayIso(): string {
   const now = new Date();
