@@ -13,15 +13,16 @@
 - Quên cả mật khẩu chính lẫn mã khôi phục thì không ai khôi phục được dữ liệu, kể cả người phát triển ứng dụng.
 - Không đưa mật khẩu, mã khôi phục, token hoặc hồ sơ thật vào mã nguồn hay GitHub.
 
-## Trạng thái bản 0.2.4
+## Trạng thái bản 0.3.0
 
 Đã hoạt động:
 
 - Tạo/Mở Sổ Sức Khỏe Gia Đình, chủ hộ, mật khẩu chính và mã khôi phục.
 - Giao diện Be Vietnam Pro, tông D Hy Vọng, cỡ chữ Bình thường/Lớn/Rất lớn.
 - Hồ sơ dạng danh sách gọn, Chi Tiết khi bấm, xem/tải chứng từ.
-- Đồng bộ Google Drive bằng thư mục nhìn thấy được, quyền `drive.file`, snapshot và chứng từ mã hóa riêng.
-- OCR trên thiết bị và Gemini đọc chứng từ bằng API key của người dùng, chỉ gửi file sau khi đồng ý từng lần.
+- Đồng bộ Google Drive bằng thư mục nhìn thấy được, quyền `drive.file`, snapshot và chứng từ mã hóa riêng; identity folder/pointer được lưu bền vững, nhiều ứng viên phải chọn rõ, và ghi pointer đọc lại và kiểm tra revision/parent trước khi ghi, xác minh sau khi ghi, giữ snapshot nhánh khi xung đột; Google Drive không bảo đảm conditional write nguyên tử trong mọi trường hợp nên vẫn cần kiểm thử xung đột hai thiết bị.
+- Mọi thay đổi envelope/backup/metadata/chứng từ local được xếp hàng ghi tuần tự; UI chỉ báo đã lưu sau IndexedDB thành công. Đổi mật khẩu hoặc mã khôi phục là thay đổi cần đồng bộ Drive; mã khôi phục mới thu hồi mã cũ trên thiết bị và chỉ hiện một lần.
+- OCR trên thiết bị và Gemini đọc chứng từ bằng API key của người dùng, chỉ gửi file sau khi đồng ý từng lần; PDF chỉ OCR tối đa 3 trang đầu và luôn báo rõ khi còn trang chưa đọc. Gợi ý thành viên không tự chọn nếu có nhiều ứng viên.
 - Lịch hẹn sắp tới dạng slide trượt ngang; tạo/sửa/xóa lịch nhắc thủ công cho tái khám, tiêm chủng và hẹn khác.
 - Đồng bộ lịch là chức năng chung: Google Lịch qua Calendar API với quyền `calendar.app.created`, hoặc file `.ics` cho lịch thiết bị; mặc định ẩn nội dung sức khỏe trên lịch bên ngoài.
 - Sao Lưu - Khôi Phục đầy đủ chứng từ mã hóa, khôi phục không cần Google Drive; pop-up nhắc sao lưu mỗi tuần một lần và công tắc Nhắc Nhở Sao Lưu Định Kỳ.
@@ -36,6 +37,8 @@ Chưa hoàn thiện:
 - OneDrive.
 - AI tham vấn sức khỏe.
 - Thông báo đẩy khi đóng ứng dụng, APK Android và setup.exe Windows.
+
+Trước khi đưa hồ sơ thật vào, hãy kiểm thử tạo Sổ, sao lưu/khôi phục và xung đột trên hai thiết bị/trình duyệt bằng dữ liệu mẫu; không dùng lại Sổ kiểm tra có mã khôi phục đã lộ.
 
 ## Chạy trên máy
 

@@ -22,7 +22,7 @@ input, select, textarea {
   width: 100%; margin-top: .35rem; border: 1px solid #cbdce8; border-radius: 14px;
   padding: .78rem .9rem; background: #fff; color: #123047;
 }
-input:focus, select:focus, textarea:focus { outline: 3px solid rgb(2 132 199 / .18); border-color: #0284c7; }
+input:focus, select:focus, textarea:focus, button:focus-visible, .switch input:focus-visible + span { outline: 3px solid rgb(2 132 199 / .45); outline-offset: 2px; border-color: #0284c7; }
 label { font-weight: 700; color: #294d66; }
 small, p { line-height: 1.55; }
 h1 { font-size: clamp(1.8rem, 5vw, 2.6rem); margin: .15rem 0 .7rem; letter-spacing: -.03em; }

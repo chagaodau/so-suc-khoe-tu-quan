@@ -1,5 +1,6 @@
 import type { AppData, BackupAttachment, BackupFile, VaultEnvelope, WrappedKey } from '../types';
 import { normalizeAppData } from './dates';
+import { assertValidAppData } from './validation';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -81,7 +82,7 @@ async function decryptPayload(dataKey: CryptoKey, payload: VaultEnvelope['payloa
     dataKey,
     base64ToBytes(payload.ciphertext) as BufferSource,
   );
-  return normalizeAppData(JSON.parse(decoder.decode(plaintext)) as AppData);
+  return assertValidAppData(normalizeAppData(JSON.parse(decoder.decode(plaintext)) as AppData));
 }
 
 export function generateRecoveryCode(): string {
@@ -167,6 +168,11 @@ export async function changeVaultPassword(
     updatedAt: new Date().toISOString(),
     passwordWrap: await wrapDataKey(dataKey, newPassword),
   };
+}
+
+/** Replaces the recovery wrapper while leaving the master password and payload intact. */
+export async function changeVaultRecoveryCode(envelope: VaultEnvelope, dataKey: CryptoKey, newCode: string): Promise<VaultEnvelope> {
+  return { ...envelope, updatedAt: new Date().toISOString(), recoveryWrap: await wrapDataKey(dataKey, normalizeRecoveryCode(newCode)) };
 }
 
 export function makeBackup(envelope: VaultEnvelope, attachments: BackupAttachment[] = []): BackupFile {

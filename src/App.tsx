@@ -11,23 +11,25 @@ import {
 } from './types';
 import {
   changeVaultPassword,
+  changeVaultRecoveryCode,
   createVault,
   generateRecoveryCode,
-  base64ToBytes,
   makeBackup,
   restoreBackup,
   unlockVault,
   unlockPayloadWithKey,
   updateVaultPayload,
 } from './lib/crypto';
-import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, clearLocalVaultData, saveEncryptedAttachment, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope } from './lib/storage';
+import { loadGoogleAccountHint, loadSyncMetadata, loadVaultEnvelope, clearLocalVaultData, saveGoogleAccountHint, saveSyncMetadata, saveVaultEnvelope, saveVaultAndAttachments, updateVaultEnvelope } from './lib/storage';
 import { clearDriveToken, connectDrive, decideSync, disconnectDrive, hasDriveToken, hashText, inspectDrive, uploadSnapshot, type DrivePointer, type SyncMetadata } from './lib/driveSync';
 import { createInitialData, createSampleData, emptyGrowth, makeId } from './lib/sample';
 import { collectBackupAttachments, getAttachmentBytes, migrateAndUploadAttachments, pendingAttachments } from './lib/attachments';
 import { appointmentsIcs, daysUntil, formatDate, growthEligible, nextGrowthDate, shouldRemindBackup, todayIso, upcomingAppointments } from './lib/dates';
-import { syncGoogleCalendar } from './lib/calendarSync';
+import { clearCalendarToken, syncGoogleCalendar } from './lib/calendarSync';
+import { MutationQueue, type DataMutation, type EnvelopeMutation, resolveDataMutation, resolveEnvelopeMutation } from './lib/mutationQueue';
 import type { OcrFields } from './lib/ocr';
-import { DEFAULT_GEMINI_MODEL, mapGeminiFields, requestGemini, suggestGeminiMember } from './lib/gemini';
+import { DEFAULT_GEMINI_MODEL, mapGeminiFields, requestGemini, suggestGeminiMember, suggestGeminiMemberCandidates } from './lib/gemini';
+import { assertValidAppData } from './lib/validation';
 
 type View = 'dashboard' | 'members' | 'documents' | 'add' | 'settings';
 type SessionMode = 'loading' | 'welcome' | 'create' | 'recoveryCode' | 'restore' | 'unlock' | 'app' | 'sample';
@@ -63,6 +65,29 @@ function fileToDataUrl(file: File): Promise<string> {
 
 function initials(name: string): string {
   return name.trim().split(/\s+/).slice(-2).map((part) => part[0]?.toUpperCase()).join('') || '?';
+}
+
+function useModalAccessibility(onClose: () => void) {
+  const dialogRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const opener = document.activeElement as HTMLElement | null;
+    if (!dialog) return;
+    const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')).filter((element) => !element.hasAttribute('disabled'));
+    (focusable()[0] ?? dialog).focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); onClose(); return; }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) { event.preventDefault(); dialog.focus(); return; }
+      const first = items[0]; const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    dialog.addEventListener('keydown', onKeyDown);
+    return () => { dialog.removeEventListener('keydown', onKeyDown); opener?.focus(); };
+  }, [onClose]);
+  return dialogRef;
 }
 
 function Avatar({ member, large = false }: { member: Member; large?: boolean }) {
@@ -116,11 +141,30 @@ export default function App() {
   const [driveRestore, setDriveRestore] = useState<VaultEnvelope | null>(null);
   const lockTimer = useRef<number | undefined>(undefined);
   const [showBackupReminder, setShowBackupReminder] = useState(false);
+  const [saveStatus, setSaveStatus] = useState('');
+  const dataQueue = useRef<MutationQueue<AppData> | null>(null);
+  const replaceData = useCallback((next: AppData) => {
+    dataQueue.current = new MutationQueue(next);
+    setData(next);
+  }, []);
+
+  const persistEnvelopeChange = useCallback(async (mutation: EnvelopeMutation, options: { sync?: boolean } = {}) => {
+    if (!envelope) return;
+    const updated = await updateVaultEnvelope((current) => resolveEnvelopeMutation(current ?? envelope, mutation));
+    setEnvelope(updated);
+    setSaveStatus('Đã lưu thay đổi bảo mật trên thiết bị');
+    if (options.sync !== false && hasDriveToken()) {
+      setSyncStatus('Thay đổi bảo mật đang chờ đồng bộ');
+      window.clearTimeout(syncTimer.current);
+      syncTimer.current = window.setTimeout(() => { void syncDrive(updated); }, 1200);
+    }
+  }, [envelope]);
 
   useEffect(() => {
     loadVaultEnvelope()
       .then((saved) => {
         setEnvelope(saved);
+        dataQueue.current = null;
         setMode('welcome');
       })
       .catch(() => {
@@ -133,6 +177,9 @@ export default function App() {
 
   const lock = useCallback(() => {
     disconnectDrive();
+    clearCalendarToken();
+    window.clearTimeout(syncTimer.current);
+    dataQueue.current = null;
     if (mode === 'sample') {
       setData(null);
       setMode(envelope ? 'unlock' : 'create');
@@ -180,18 +227,30 @@ export default function App() {
     return () => { cancelled = true; };
   }, [mode, view, data?.settings.storageProvider, syncMeta, googleAccountHint]);
 
-  const persistData = useCallback(async (next: AppData) => {
-    setData(next);
-    if (mode !== 'app' || !envelope || !dataKey) return;
-    const updated = await updateVaultPayload(envelope, dataKey, next);
-    await saveVaultEnvelope(updated);
-    setEnvelope(updated);
-    if (hasDriveToken()) {
-      setSyncStatus('Có thay đổi đang chờ đồng bộ');
-      window.clearTimeout(syncTimer.current);
-      syncTimer.current = window.setTimeout(() => { void syncDrive(updated); }, 1200);
+  const persistData = useCallback(async (mutation: DataMutation) => {
+    if (mode !== 'app' || !envelope || !dataKey || !data) return;
+    const queue = dataQueue.current ?? (dataQueue.current = new MutationQueue(data));
+    setSaveStatus('Đang lưu…');
+    try {
+      await queue.enqueue(async (currentData) => {
+        const next = assertValidAppData(resolveDataMutation(currentData, mutation));
+        const updated = await updateVaultEnvelope(async (base) => updateVaultPayload(base ?? envelope, dataKey, next));
+        setEnvelope(updated); setData(next);
+        return next;
+      }, (next) => {
+        setData(next); setSaveStatus('Đã lưu trên thiết bị');
+        if (hasDriveToken()) {
+          setSyncStatus('Có thay đổi đang chờ đồng bộ');
+          window.clearTimeout(syncTimer.current);
+          window.clearTimeout(syncTimer.current);
+          syncTimer.current = window.setTimeout(() => { void syncDrive(); }, 1200);
+        }
+      });
+    } catch (caught) {
+      setSaveStatus(`Chưa lưu được: ${caught instanceof Error ? caught.message : 'Lỗi ghi dữ liệu'}`);
+      throw caught;
     }
-  }, [dataKey, envelope, mode]);
+  }, [data, dataKey, envelope, mode]);
 
   async function connectGoogleDrive() {
     setSyncError(''); setSyncStatus('Đang kết nối Google Drive…');
@@ -200,7 +259,7 @@ export default function App() {
       setGoogleAccountHint(email);
       await saveGoogleAccountHint(email);
       setDriveTokenVersion((version) => version + 1);
-      const remote = await inspectDrive();
+      const remote = await inspectDrive(syncMeta ?? undefined);
       setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
       setRemotePointer(remote.pointer); setRemoteEnvelope(remote.snapshot ?? null);
       if (remote.snapshot && !envelope) {
@@ -219,19 +278,24 @@ export default function App() {
     if (!local || !hasDriveToken()) return;
     setSyncError(''); setSyncStatus('Đang đồng bộ…');
     try {
-      const remote = await inspectDrive(); setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
+      const remote = await inspectDrive(syncMeta ?? undefined); setRemoteLocation({ folderId: remote.folderId, pointerId: remote.pointerId });
+      if (remote.vaultId && (!syncMeta || syncMeta.vaultId !== remote.vaultId)) {
+        const identityMeta = { folderId: remote.folderId, pointerId: remote.pointerId ?? '', vaultId: remote.vaultId, revision: remote.pointer?.revision ?? syncMeta?.revision ?? 0, envelopeUpdatedAt: remote.snapshot?.updatedAt ?? syncMeta?.envelopeUpdatedAt ?? '', envelopeHash: syncMeta?.envelopeHash ?? '', lastSyncedAt: syncMeta?.lastSyncedAt ?? '' };
+        setSyncMeta(identityMeta);
+        await saveSyncMetadata(identityMeta);
+      }
       if (dataKey && data) {
         const migrated = await migrateAndUploadAttachments(data, dataKey, remote.folderId);
         if (migrated !== data) {
           const updated = await updateVaultPayload(local, dataKey, migrated);
-          await saveVaultEnvelope(updated); setEnvelope(updated); setData(migrated); local = updated;
+          await persistEnvelopeChange(updated); replaceData(migrated); local = updated;
         }
       }
       const localText = JSON.stringify(local); const localHash = await hashText(localText);
       if (!remote.snapshot) {
         const pointer = await uploadSnapshot(local, remote.folderId, undefined, undefined);
-        const next = { folderId: remote.folderId, pointerId: '', revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
-        const info = await inspectDrive(); next.pointerId = info.pointerId ?? ''; setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); return;
+        const next = { folderId: remote.folderId, pointerId: '', vaultId: pointer.vaultId, revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
+        const info = await inspectDrive(next); next.pointerId = info.pointerId ?? ''; next.vaultId = info.vaultId ?? next.vaultId; setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); return;
       }
       if (!syncMeta) {
         setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Hai bản Sổ Sức Khỏe đã tồn tại. Chọn bản cần giữ để tiếp tục.'); return;
@@ -245,14 +309,14 @@ export default function App() {
       }
       if (force === 'remote' || decision === 'download') {
         const remoteData = await unlockPayloadWithKey(remote.snapshot, dataKey!);
-        setEnvelope(remote.snapshot); await saveVaultEnvelope(remote.snapshot); setData(remoteData);
-        const next = { folderId: remote.folderId, pointerId: remote.pointerId!, revision: remote.pointer!.revision, envelopeUpdatedAt: remote.snapshot.updatedAt, envelopeHash: await hashText(JSON.stringify(remote.snapshot)), lastSyncedAt: new Date().toISOString() };
+        await persistEnvelopeChange(remote.snapshot, { sync: false }); replaceData(remoteData);
+        const next = { folderId: remote.folderId, pointerId: remote.pointerId!, vaultId: remote.pointer!.vaultId, revision: remote.pointer!.revision, envelopeUpdatedAt: remote.snapshot.updatedAt, envelopeHash: await hashText(JSON.stringify(remote.snapshot)), lastSyncedAt: new Date().toISOString() };
         setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã tải bản Drive về'); return;
       }
       if (decision === 'conflict' && force !== 'local') { setRemoteEnvelope(remote.snapshot); setRemotePointer(remote.pointer); setSyncStatus('Xung đột: cả thiết bị và Drive đã thay đổi. Chọn phiên bản.'); return; }
       if (decision === 'unchanged') { setSyncStatus('Đã đồng bộ'); return; }
       const pointer = await uploadSnapshot(local, remote.folderId, remote.pointerId, remote.pointer);
-      const next = { folderId: remote.folderId, pointerId: remote.pointerId!, revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
+      const next = { folderId: remote.folderId, pointerId: remote.pointerId!, vaultId: pointer.vaultId, revision: pointer.revision, envelopeUpdatedAt: local.updatedAt, envelopeHash: localHash, lastSyncedAt: new Date().toISOString() };
       setSyncMeta(next); await saveSyncMetadata(next); setSyncStatus('Đã đồng bộ'); setRemoteEnvelope(null);
     } catch (caught) { const message = caught instanceof Error ? caught.message : 'Đồng bộ thất bại.'; if (message.includes('(403)')) { clearDriveToken(); setDriveTokenVersion((version) => version + 1); } setSyncStatus('Chưa đồng bộ'); setSyncError(message); }
   }
@@ -264,15 +328,15 @@ export default function App() {
     if (!envelope || !remoteLocation) return;
     try {
       const pointer = await uploadSnapshot(envelope, remoteLocation.folderId, remoteLocation.pointerId, remotePointer);
-      const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', revision: pointer.revision, envelopeUpdatedAt: envelope.updatedAt, envelopeHash: await hashText(JSON.stringify(envelope)), lastSyncedAt: new Date().toISOString() };
+      const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', vaultId: pointer.vaultId, revision: pointer.revision, envelopeUpdatedAt: envelope.updatedAt, envelopeHash: await hashText(JSON.stringify(envelope)), lastSyncedAt: new Date().toISOString() };
       setSyncMeta(next); await saveSyncMetadata(next); setRemoteEnvelope(null); setSyncStatus('Bản trên thiết bị đã lưu thành phiên bản Drive mới.');
     } catch (caught) { setSyncError(caught instanceof Error ? caught.message : 'Không lưu được phiên bản mới.'); }
   }
   async function handleDriveRestore(secret: string, method: 'password' | 'recovery') {
     if (!driveRestore || !remoteLocation || !remotePointer) return;
     const unlocked = await unlockVault(driveRestore, secret, method);
-    await saveVaultEnvelope(driveRestore); setEnvelope(driveRestore); setData(unlocked.data); setDataKey(unlocked.dataKey); setMode('app');
-    const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', revision: remotePointer.revision, envelopeUpdatedAt: driveRestore.updatedAt, envelopeHash: await hashText(JSON.stringify(driveRestore)), lastSyncedAt: new Date().toISOString() };
+    await persistEnvelopeChange(driveRestore, { sync: false }); replaceData(unlocked.data); setDataKey(unlocked.dataKey); setMode('app');
+    const next = { folderId: remoteLocation.folderId, pointerId: remoteLocation.pointerId ?? '', vaultId: remotePointer.vaultId, revision: remotePointer.revision, envelopeUpdatedAt: driveRestore.updatedAt, envelopeHash: await hashText(JSON.stringify(driveRestore)), lastSyncedAt: new Date().toISOString() };
     setSyncMeta(next); await saveSyncMetadata(next); setDriveRestore(null); setSyncStatus('Đã khôi phục và đồng bộ Sổ Sức Khỏe từ Drive');
   }
 
@@ -293,7 +357,7 @@ export default function App() {
       const created = await createVault(initial, password, recoveryCode);
       await saveVaultEnvelope(created.envelope);
       setEnvelope(created.envelope);
-      setData(initial);
+      replaceData(initial);
       setDataKey(created.dataKey);
       setPendingRecovery(recoveryCode);
       setRecoveryConfirmed(false);
@@ -316,6 +380,7 @@ export default function App() {
     try {
       const unlocked = await unlockVault(envelope, secret, method);
       setData(unlocked.data);
+      dataQueue.current = new MutationQueue(unlocked.data);
       setDataKey(unlocked.dataKey);
       setMode('app');
     } catch {
@@ -328,7 +393,7 @@ export default function App() {
   }
 
   function enterSample() {
-    setData(createSampleData());
+    replaceData(createSampleData());
     setDataKey(null);
     setError('');
     setNotice('');
@@ -337,17 +402,9 @@ export default function App() {
   }
 
   async function handleRestore(file: File, secret: string, method: 'password' | 'recovery') {
-    const restored = await restoreBackup(await file.text(), secret, method, async (restoredEnvelope, attachments) => {
-      for (const attachment of attachments) {
-        await saveEncryptedAttachment(attachment.id, {
-          iv: attachment.iv,
-          ciphertext: base64ToBytes(attachment.ciphertext).slice().buffer,
-        });
-      }
-      await saveVaultEnvelope(restoredEnvelope);
-    });
+    const restored = await restoreBackup(await file.text(), secret, method, saveVaultAndAttachments);
     setEnvelope(restored.envelope);
-    setData(restored.data);
+    replaceData(restored.data);
     setDataKey(restored.dataKey);
     setMode('app');
     setNotice(restored.missingAttachments
@@ -471,7 +528,7 @@ export default function App() {
       </header>
       {isSample && <div className="sample-banner">ĐANG XEM DỮ LIỆU MẪU — thay đổi chỉ nằm trong phiên này, không ghi vào Sổ thật. Không nhập hồ sơ thật tại đây.</div>}
       {notice && <div className="notice">{notice}<button aria-label="Đóng thông báo" onClick={() => setNotice('')}>×</button></div>}
-      {showBackupReminder && envelope && !isSample && <div className="modal-backdrop" role="presentation"><section className="backup-modal" role="dialog" aria-modal="true" aria-labelledby="backup-reminder-title"><div className="backup-icon" aria-hidden="true">↓</div><p className="backup-kicker">Đã đến hạn sao lưu</p><h2 id="backup-reminder-title">Nhắc sao lưu định kỳ</h2><p>{data.settings.lastBackupAt ? `Đã một tuần kể từ lần sao lưu gần nhất (${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}). ` : ''}Sao lưu ngay để tải một file .json đầy đủ chứng từ mã hóa về máy và cất riêng.</p><div className="button-row"><button onClick={() => { const now = new Date().toISOString(); void persistData({ ...data, settings: { ...data.settings, lastBackupReminderAt: now } }); setShowBackupReminder(false); }}>Bỏ qua</button><button className="backup-primary" disabled={!dataKey} onClick={() => { if (!dataKey) return; void downloadFullBackup(data, envelope, dataKey).then(async (count) => { const now = new Date().toISOString(); await persistData({ ...data, settings: { ...data.settings, lastBackupAt: now, lastBackupReminderAt: now } }); setShowBackupReminder(false); setNotice(`Đã sao lưu đầy đủ dữ liệu và ${count} chứng từ mã hóa.`); }).catch((caught) => setNotice(caught instanceof Error ? caught.message : 'Chưa sao lưu được dữ liệu.')); }}>Sao lưu ngay</button></div></section></div>}
+      {showBackupReminder && envelope && !isSample && <BackupReminderModal data={data} envelope={envelope} dataKey={dataKey} onChange={persistData} onClose={() => setShowBackupReminder(false)} onNotice={setNotice} />}
       <main className="content">
         {view === 'dashboard' && (
           <Dashboard
@@ -500,7 +557,8 @@ export default function App() {
             envelope={envelope}
             dataKey={dataKey}
             onChange={persistData}
-            onEnvelopeChange={setEnvelope}
+            onEnvelopeChange={persistEnvelopeChange}
+            saveStatus={saveStatus}
             onRestore={handleRestore}
             onReset={async () => { disconnectDrive(); await clearLocalVaultData(); window.location.reload(); }}
             onNotice={setNotice}
@@ -577,7 +635,7 @@ function DriveRestoreBox({ onConnect, envelope, error, status, onRestore }: { on
 function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpenDocument, onChange, googleAccountHint }: {
   data: AppData;
   upcomingCount: number;
-  onChange: (data: AppData) => Promise<void>;
+  onChange: (data: DataMutation) => Promise<void>;
   googleAccountHint: string | null;
   onOpenMembers: () => void;
   onOpenDocuments: () => void;
@@ -625,7 +683,7 @@ function Dashboard({ data, upcomingCount, onOpenMembers, onOpenDocuments, onOpen
 
 function CalendarSyncPanel({ data, onChange, googleAccountHint }: {
   data: AppData;
-  onChange: (data: AppData) => Promise<void>;
+  onChange: (data: DataMutation) => Promise<void>;
   googleAccountHint: string | null;
 }) {
   const [busy, setBusy] = useState(false);
@@ -633,7 +691,11 @@ function CalendarSyncPanel({ data, onChange, googleAccountHint }: {
   const [error, setError] = useState('');
   const mode = data.settings.calendarSync ?? 'none';
   async function updateSettings(patch: Partial<AppData['settings']>) {
-    await onChange({ ...data, settings: { ...data.settings, ...patch } });
+    try {
+      await onChange((current) => ({ ...current, settings: { ...current.settings, ...patch } }));
+    } catch (caught) {
+      setError(caught instanceof Error ? `Chưa lưu được cài đặt: ${caught.message}` : 'Chưa lưu được cài đặt.');
+    }
   }
   async function syncNow() {
     setBusy(true); setMessage(''); setError('');
@@ -662,7 +724,7 @@ function CalendarSyncPanel({ data, onChange, googleAccountHint }: {
 
 function Appointments({ data, onChange, onOpenDocument, googleAccountHint }: {
   data: AppData;
-  onChange: (data: AppData) => Promise<void>;
+  onChange: (data: DataMutation) => Promise<void>;
   onOpenDocument: (id: string) => void;
   googleAccountHint: string | null;
 }) {
@@ -677,7 +739,7 @@ function Appointments({ data, onChange, onOpenDocument, googleAccountHint }: {
     const reminder: ManualReminder = { id: editing?.id ?? makeId(), memberId: String(form.get('memberId') ?? ''), kind: String(form.get('kind')) as ManualReminder['kind'],
       title: String(form.get('title') ?? '').trim(), date: String(form.get('date') ?? ''), time: String(form.get('time') ?? '') || undefined,
       location: String(form.get('location') ?? '').trim() || undefined, remindBeforeMinutes: Number(form.get('remind')) || undefined };
-    await onChange({ ...data, reminders: [...(data.reminders ?? []).filter((item) => item.id !== reminder.id), reminder] }); setEditing(null); setAdding(false);
+    await onChange((current) => ({ ...current, reminders: [...(current.reminders ?? []).filter((item) => item.id !== reminder.id), reminder] })); setEditing(null); setAdding(false);
   }
   function goTo(index: number) {
     const next = Math.max(0, Math.min(index, items.length - 1));
@@ -718,7 +780,7 @@ function MembersView({ data, selected, onSelect, onChange }: {
   data: AppData;
   selected?: Member;
   onSelect: (id: string) => void;
-  onChange: (data: AppData) => Promise<void>;
+  onChange: (data: DataMutation) => Promise<void>;
 }) {
   const [editing, setEditing] = useState<Member | null>(null);
   const [adding, setAdding] = useState(false);
@@ -743,7 +805,9 @@ function MembersView({ data, selected, onSelect, onChange }: {
     const members = current
       ? data.members.map((item) => item.id === member.id ? member : item)
       : [...data.members, member];
-    await onChange({ ...data, members });
+    await onChange((current) => ({ ...current, members: current.members.some((item) => item.id === member.id)
+      ? current.members.map((item) => item.id === member.id ? member : item)
+      : [...current.members, member] }));
     onSelect(member.id);
     setEditing(null);
     setAdding(false);
@@ -751,11 +815,11 @@ function MembersView({ data, selected, onSelect, onChange }: {
 
   async function deleteMember(member: Member) {
     if (member.isOwner || !window.confirm(`Xóa thành viên ${member.name}? Hồ sơ liên quan cũng sẽ bị xóa.`)) return;
-    await onChange({
-      ...data,
-      members: data.members.filter((item) => item.id !== member.id),
-      documents: data.documents.filter((doc) => doc.memberId !== member.id),
-    });
+    await onChange((current) => ({
+      ...current,
+      members: current.members.filter((item) => item.id !== member.id),
+      documents: current.documents.filter((doc) => doc.memberId !== member.id),
+    }));
   }
 
   const formMember = editing;
@@ -798,10 +862,10 @@ function MembersView({ data, selected, onSelect, onChange }: {
   );
 }
 
-function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member; onChange: (data: AppData) => Promise<void> }) {
+function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member; onChange: (data: DataMutation) => Promise<void> }) {
   const nextDate = nextGrowthDate(member);
   async function updateMember(next: Member) {
-    await onChange({ ...data, members: data.members.map((item) => item.id === next.id ? next : item) });
+    await onChange((current) => ({ ...current, members: current.members.map((item) => item.id === next.id ? next : item) }));
   }
   async function addMeasurement(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -851,7 +915,7 @@ function GrowthPanel({ data, member, onChange }: { data: AppData; member: Member
   );
 }
 
-function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelectedDocumentChange, initialAdd = false }: { data: AppData; onChange: (data: AppData) => Promise<void>; dataKey: CryptoKey | null; selectedDocumentId: string; onSelectedDocumentChange: (id: string) => void; initialAdd?: boolean }) {
+function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelectedDocumentChange, initialAdd = false }: { data: AppData; onChange: (data: DataMutation) => Promise<void>; dataKey: CryptoKey | null; selectedDocumentId: string; onSelectedDocumentChange: (id: string) => void; initialAdd?: boolean }) {
   const selectedDocument = data.documents.find((doc) => doc.id === selectedDocumentId);
   const [showForm, setShowForm] = useState(initialAdd);
   const [fields, setFields] = useState({ memberId: data.members[0]?.id ?? '', type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false });
@@ -860,6 +924,7 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
   const [ocrStatus, setOcrStatus] = useState('');
   const [ocrError, setOcrError] = useState('');
   const [ocrSuggestedMember, setOcrSuggestedMember] = useState('');
+  const [ocrMemberCandidates, setOcrMemberCandidates] = useState<string[]>([]);
   const [autoFilled, setAutoFilled] = useState<Set<string>>(new Set());
   const [ocrConfidence, setOcrConfidence] = useState<OcrFields['confidence'] | null>(null);
   const [followUpMode, setFollowUpMode] = useState<'none' | 'date'>('none');
@@ -871,7 +936,7 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
     setAutoFilled((current) => { const next = new Set(current); next.delete(name); return next; });
   }
   async function selectAttachment(file?: File) {
-    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setAutoFilled(new Set()); setOcrConfidence(null); setShowAiConsent(false); setAiConsent(false); setFollowUpMode('none');
+    setAttachment(file ?? null); setFields((current) => ({ ...current, type: '', date: '', facility: '', diagnosis: '', medication: '', followUpDate: '', needsReview: false })); setOcrText(''); setOcrError(''); setOcrStatus(''); setOcrSuggestedMember(''); setOcrMemberCandidates([]); setAutoFilled(new Set()); setOcrConfidence(null); setShowAiConsent(false); setAiConsent(false); setFollowUpMode('none');
     if (!file) return;
     if (file.size > 8 * 1024 * 1024) { setOcrError('Chứng từ lớn hơn 8 MB. Hãy nén hoặc chụp lại nhỏ hơn.'); return; }
     setOcrStatus('Đang chuẩn bị OCR trên thiết bị…');
@@ -887,7 +952,7 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
         if (value) { next[key] = value; filled.add(key); }
       }
       setFields((current) => ({ ...current, ...next, needsReview: true })); if (next.followUpDate) setFollowUpMode('date');
-      setAutoFilled(filled); setOcrSuggestedMember(parsed.memberId ?? ''); setOcrConfidence(parsed.confidence);
+      setAutoFilled(filled); setOcrSuggestedMember(parsed.memberId ?? ''); setOcrMemberCandidates(parsed.memberCandidates ?? []); setOcrConfidence(parsed.confidence);
       setOcrStatus(text.trim().length >= 20 ? 'Đã đọc xong bằng PaddleOCR v2. Hãy kiểm tra các trường được tự điền.' : 'Không tìm thấy đủ văn bản; bạn vẫn có thể nhập thủ công và lưu tệp đính kèm.');
     } catch (caught) {
       setOcrError(caught instanceof Error ? caught.message : 'OCR không thành công. Bạn vẫn có thể nhập thủ công và lưu tệp.');
@@ -906,7 +971,8 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
       const next: Partial<typeof fields> = {};
       for (const [key, value] of Object.entries(mapped) as Array<[keyof typeof mapped, string]>) if (value) { (next as Record<string, unknown>)[key] = value; filled.add(key); }
       setFields((current) => ({ ...current, ...next, needsReview: true })); setFollowUpMode(next.followUpDate ? 'date' : 'none'); setOcrConfidence(null);
-      setAutoFilled(filled); setOcrSuggestedMember(suggestGeminiMember(result, data.members)); setOcrText(result.rawText ?? '');
+      const geminiCandidates = suggestGeminiMemberCandidates(result, data.members);
+      setAutoFilled(filled); setOcrSuggestedMember(suggestGeminiMember(result, data.members)); setOcrMemberCandidates(geminiCandidates); setOcrText(result.rawText ?? '');
       setOcrStatus('Gemini đã trích xuất. Hãy kiểm tra kỹ mọi trường được tự điền trước khi lưu.'); setShowAiConsent(false); setAiConsent(false);
     } catch (caught) {
       const message = caught instanceof Error ? caught.message.replaceAll(data.settings.geminiApiKey ?? '\u0000', '[đã ẩn]') : 'Không đọc được chứng từ bằng Gemini.';
@@ -936,7 +1002,7 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
       attachmentDataUrl,
       createdAt: new Date().toISOString(),
     };
-    await onChange({ ...data, documents: [doc, ...data.documents] });
+    await onChange((current) => ({ ...current, documents: [doc, ...current.documents] }));
     setShowForm(false);
   }
   return (
@@ -945,7 +1011,8 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
       {showForm && (
         <form className="card form-stack" onSubmit={addDocument}>
           <label>Thành viên<select value={fields.memberId} onChange={(e) => updateField('memberId', e.target.value)} required>{data.members.map((member) => <option key={member.id} value={member.id}>{member.name} — {member.role}</option>)}</select></label>
-          {ocrSuggestedMember && <div className="info-box"><strong>Gợi ý thành viên:</strong> {data.members.find((m) => m.id === ocrSuggestedMember)?.name}. Chỉ áp dụng khi bạn xác nhận. <button type="button" onClick={() => updateField('memberId', ocrSuggestedMember)}>Dùng gợi ý này</button></div>}
+          {ocrMemberCandidates.length > 1 && <div className="warning"><strong>OCR tìm thấy nhiều thành viên có thể phù hợp.</strong><p>Không tự chọn để tránh gán nhầm. Hãy chọn đúng người hoặc để chưa phân loại.</p><select aria-label="Chọn thành viên từ gợi ý OCR" value={fields.memberId} onChange={(event) => updateField('memberId', event.target.value)}><option value="">Chưa phân loại</option>{ocrMemberCandidates.map((id) => { const member = data.members.find((item) => item.id === id); return member ? <option key={id} value={id}>{member.name} — {member.dateOfBirth || 'chưa có ngày sinh'}</option> : null; })}</select></div>}
+          {ocrSuggestedMember && ocrMemberCandidates.length === 1 && <div className="info-box"><strong>Gợi ý thành viên:</strong> {data.members.find((m) => m.id === ocrSuggestedMember)?.name}. Chỉ áp dụng khi bạn xác nhận. <button type="button" onClick={() => updateField('memberId', ocrSuggestedMember)}>Dùng gợi ý này</button></div>}
           <div className="two-columns">
             <label>Loại chứng từ{autoFilled.has('type') && <small> · Tự điền</small>}<input value={fields.type} onChange={(e) => updateField('type', e.target.value)} required placeholder="Khám bệnh, xét nghiệm, toa thuốc…" /></label>
             <label>Ngày khám{autoFilled.has('date') && <small> · Tự điền</small>}<input value={fields.date} onChange={(e) => updateField('date', e.target.value)} type="date" required /></label>
@@ -966,7 +1033,7 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
       {data.documents.length === 0 ? <p className="empty">Chưa có chứng từ nào.</p> : [...data.documents]
         .sort((a, b) => b.date.localeCompare(a.date))
         .map((doc) => <DocumentCard key={doc.id} doc={doc} member={data.members.find((member) => member.id === doc.memberId)} onOpen={() => onSelectedDocumentChange(doc.id)} />)}
-      {selectedDocument && <DocumentDetail doc={selectedDocument} member={data.members.find((member) => member.id === selectedDocument.memberId)} onClose={() => onSelectedDocumentChange('')} onDelete={() => { void onChange({ ...data, documents: data.documents.filter((item) => item.id !== selectedDocument.id) }); onSelectedDocumentChange(''); }} onAttachment={(open) => {
+      {selectedDocument && <DocumentDetail doc={selectedDocument} member={data.members.find((member) => member.id === selectedDocument.memberId)} onClose={() => onSelectedDocumentChange('')} onDelete={() => { void onChange((current) => ({ ...current, documents: current.documents.filter((item) => item.id !== selectedDocument.id) })); onSelectedDocumentChange(''); }} onAttachment={(open) => {
         const doc = selectedDocument;
         const preview = open ? window.open('', '_blank') : null;
         void (async () => { try { if (!dataKey) throw new Error('Sổ Sức Khỏe chưa mở khóa.'); const bytes = await getAttachmentBytes(doc, dataKey); const inlineMime = doc.attachmentDataUrl?.match(/^data:([^;,]+)/)?.[1]; const blob = new Blob([bytes.slice().buffer], { type: doc.attachmentRef?.mimeType ?? inlineMime ?? 'application/octet-stream' }); const url = URL.createObjectURL(blob); if (open && preview) preview.location.href = url; else { preview?.close(); const link = document.createElement('a'); link.href = url; link.download = doc.attachmentName ?? 'chung-tu'; link.click(); } window.setTimeout(() => URL.revokeObjectURL(url), 60_000); } catch (caught) { preview?.close(); window.alert(caught instanceof Error ? caught.message : 'Không mở được chứng từ.'); } })();
@@ -975,12 +1042,30 @@ function DocumentsView({ data, onChange, dataKey, selectedDocumentId, onSelected
   );
 }
 
+function BackupReminderModal({ data, envelope, dataKey, onChange, onClose, onNotice }: { data: AppData; envelope: VaultEnvelope; dataKey: CryptoKey | null; onChange: (data: DataMutation) => Promise<void>; onClose: () => void; onNotice: (message: string) => void }) {
+  const dialogRef = useModalAccessibility(onClose);
+  const [busy, setBusy] = useState(false);
+  async function backup() {
+    if (!dataKey || busy) return;
+    setBusy(true);
+    try {
+      const count = await downloadFullBackup(data, envelope, dataKey);
+      const now = new Date().toISOString();
+      await onChange((current) => ({ ...current, settings: { ...current.settings, lastBackupAt: now, lastBackupReminderAt: now } }));
+      onClose(); onNotice(`Đã sao lưu đầy đủ dữ liệu và ${count} chứng từ mã hóa.`);
+    } catch (caught) { onNotice(caught instanceof Error ? caught.message : 'Chưa sao lưu được dữ liệu.'); }
+    finally { setBusy(false); }
+  }
+  return <div className="modal-backdrop" role="presentation"><section ref={dialogRef} tabIndex={-1} className="backup-modal" role="dialog" aria-modal="true" aria-labelledby="backup-reminder-title"><div className="backup-icon" aria-hidden="true">↓</div><p className="backup-kicker">Đã đến hạn sao lưu</p><h2 id="backup-reminder-title">Nhắc sao lưu định kỳ</h2><p>{data.settings.lastBackupAt ? `Đã một tuần kể từ lần sao lưu gần nhất (${new Date(data.settings.lastBackupAt).toLocaleDateString('vi-VN')}). ` : ''}Sao lưu ngay để tải một file .json đầy đủ chứng từ mã hóa về máy và cất riêng.</p><div className="button-row"><button onClick={() => { const now = new Date().toISOString(); void onChange((current) => ({ ...current, settings: { ...current.settings, lastBackupReminderAt: now } })); onClose(); }}>Bỏ qua</button><button className="backup-primary" disabled={!dataKey || busy} onClick={() => void backup()}>{busy ? 'Đang sao lưu…' : 'Sao lưu ngay'}</button></div></section></div>;
+}
+
 function DocumentDetail({ doc, member, onClose, onDelete, onAttachment }: { doc: HealthDocument; member?: Member; onClose: () => void; onDelete: () => void; onAttachment: (open: boolean) => void }) {
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="card document-detail" role="dialog" aria-modal="true" aria-labelledby="document-detail-title">
+  const dialogRef = useModalAccessibility(onClose);
+  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section ref={dialogRef} tabIndex={-1} className="card document-detail" role="dialog" aria-modal="true" aria-labelledby="document-detail-title">
     <div className="section-heading"><div><p className="eyebrow">Chi tiết chứng từ</p><h2 id="document-detail-title">{doc.type}</h2></div><button type="button" aria-label="Đóng" onClick={onClose}>×</button></div>
     <dl className="document-fields"><div><dt>Thành viên</dt><dd>{member?.name ?? 'Chưa phân loại'}</dd></div><div><dt>Ngày khám</dt><dd>{formatDate(doc.date)}</dd></div><div><dt>Cơ sở khám</dt><dd>{doc.facility || 'Chưa ghi'}</dd></div><div><dt>Trạng thái</dt><dd>{doc.needsReview ? 'Cần xem lại' : 'Đã ghi nhận'}</dd></div><div><dt>Chẩn đoán</dt><dd>{doc.diagnosis || 'Chưa ghi'}</dd></div><div><dt>Thuốc</dt><dd>{doc.medication || 'Chưa ghi'}</dd></div><div><dt>Tái khám</dt><dd>{doc.followUpDate ? formatDate(doc.followUpDate) : 'Không có lịch'}</dd></div></dl>
     {(doc.attachmentDataUrl || doc.attachmentRef) && <div className="form-stack"><strong>Tệp đính kèm: {doc.attachmentName ?? 'Chứng từ'}</strong><div className="button-row"><button type="button" onClick={() => onAttachment(true)}>Xem chứng từ</button><button type="button" onClick={() => onAttachment(false)}>Tải chứng từ</button></div></div>}
-    <div className="button-row document-detail-actions"><button type="button" className="danger ghost" onClick={onDelete}>Xóa chứng từ</button><button type="button" onClick={onClose}>Quay lại</button></div>
+    <div className="button-row document-detail-actions"><button type="button" className="danger ghost" onClick={() => { if (window.confirm(`Xóa chứng từ “${doc.type}” ngày ${formatDate(doc.date)}? Thao tác này xóa hồ sơ khỏi Sổ trên thiết bị.`)) onDelete(); }}>Xóa chứng từ</button><button type="button" onClick={onClose}>Quay lại</button></div>
   </section></div>;
 }
 
@@ -1048,17 +1133,17 @@ function AiView({ data }: { data: AppData }) {
   );
 }
 
-function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onReset, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore, googleAccountHint }: {
+function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeChange, onRestore, onReset, onNotice, syncStatus, syncError, syncMeta, hasToken, tokenVersion, saveStatus, onConnect, onSync, onDisconnect, onUseRemote, onKeepLocal, conflict, driveRestore, onDriveRestore, googleAccountHint }: {
   data: AppData;
   isSample: boolean;
   envelope: VaultEnvelope | null;
   dataKey: CryptoKey | null;
-  onChange: (data: AppData) => Promise<void>;
-  onEnvelopeChange: (envelope: VaultEnvelope) => void;
+  onChange: (data: DataMutation) => Promise<void>;
+  onEnvelopeChange: (mutation: EnvelopeMutation) => Promise<void>;
   onRestore: (file: File, secret: string, method: 'password' | 'recovery') => Promise<void>;
   onReset: () => Promise<void>;
   onNotice: (notice: string) => void;
-  syncStatus: string; syncError: string; syncMeta: SyncMetadata | null; hasToken: boolean; tokenVersion: number;
+  syncStatus: string; syncError: string; syncMeta: SyncMetadata | null; hasToken: boolean; tokenVersion: number; saveStatus: string;
   onConnect: () => Promise<void>; onSync: () => Promise<void>; onDisconnect: () => Promise<void>;
   onUseRemote: () => Promise<void>; onKeepLocal: () => Promise<void>; conflict: boolean;
   driveRestore: VaultEnvelope | null; onDriveRestore: (secret: string, method: 'password' | 'recovery') => Promise<void>;
@@ -1069,8 +1154,16 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
   const [geminiModelDraft, setGeminiModelDraft] = useState(data.settings.geminiModel ?? DEFAULT_GEMINI_MODEL);
   const [backupBusy, setBackupBusy] = useState(false);
   const [resetText, setResetText] = useState('');
-  async function updateSettings(patch: Partial<AppData['settings']>) {
-    await onChange({ ...data, settings: { ...data.settings, ...patch } });
+  const [newRecoveryCode, setNewRecoveryCode] = useState('');
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  async function updateSettings(patch: Partial<AppData['settings']>): Promise<boolean> {
+    try {
+      await onChange((current) => ({ ...current, settings: { ...current.settings, ...patch } }));
+      return true;
+    } catch (caught) {
+      setMessage(caught instanceof Error ? `Chưa lưu được cài đặt: ${caught.message}` : 'Chưa lưu được cài đặt.');
+      return false;
+    }
   }
   async function changeFamilyPhoto(file: File) {
     if (file.size > 8 * 1024 * 1024) return setMessage('Ảnh gia đình lớn hơn 8 MB. Hãy chọn ảnh nhỏ hơn.');
@@ -1096,15 +1189,25 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
     const confirm = String(form.get('confirmPassword') ?? '');
     if (password.length < 8) return setMessage('Mật khẩu mới cần ít nhất 8 ký tự.');
     if (password !== confirm) return setMessage('Hai lần nhập mật khẩu mới chưa khớp.');
-    const updated = await changeVaultPassword(envelope, dataKey, password);
-    await saveVaultEnvelope(updated);
-    onEnvelopeChange(updated);
-    event.currentTarget.reset();
-    setMessage('Đã đổi mật khẩu chính. Mã khôi phục cũ vẫn dùng được.');
+    try {
+      await onEnvelopeChange((current) => changeVaultPassword(current, dataKey, password));
+      event.currentTarget.reset();
+      setMessage('Đã đổi mật khẩu chính trên thiết bị. Mã khôi phục hiện tại vẫn dùng được; Drive sẽ cập nhật sau khi đồng bộ.');
+    } catch (caught) { setMessage(caught instanceof Error ? `Chưa đổi được mật khẩu: ${caught.message}` : 'Chưa đổi được mật khẩu.'); }
+  }
+  async function submitRecoveryCode() {
+    if (!envelope || !dataKey || isSample) return;
+    const code = generateRecoveryCode();
+    try {
+      await onEnvelopeChange((current) => changeVaultRecoveryCode(current, dataKey, code));
+      setNewRecoveryCode(code); setRecoveryConfirmed(false);
+      setMessage('Đã tạo mã khôi phục mới. Mã cũ đã bị thu hồi trên thiết bị; Drive/backup cũ vẫn mở được cho tới khi được cập nhật.');
+    } catch (caught) { setMessage(caught instanceof Error ? `Chưa đổi được mã khôi phục: ${caught.message}` : 'Chưa đổi được mã khôi phục.'); }
   }
   return (
     <section className="page">
       <p className="eyebrow">Tùy chọn</p><h1>Cài đặt</h1>
+      {saveStatus && <p className="info-box" role="status">{saveStatus}</p>}
       {message && <p className="info-box">{message}</p>}
       <SettingsGroup title="Hiển thị">
         <label>Cỡ chữ<select value={data.settings.fontSize ?? 'normal'} onChange={(event) => updateSettings({ fontSize: event.target.value as 'normal' | 'large' | 'xlarge' })}><option value="normal">Bình thường</option><option value="large">Lớn</option><option value="xlarge">Rất lớn</option></select></label>
@@ -1124,10 +1227,10 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
       <SettingsGroup title="AI đọc chứng từ">
         <p>Gemini là tùy chọn. Tệp chỉ được gửi khi bạn xác nhận riêng trong biểu mẫu chứng từ. Dữ liệu y tế có thể được xử lý theo điều khoản tài khoản Google; free tier có thể dùng dữ liệu để cải thiện sản phẩm và con người xem xét. Khuyến nghị dùng dự án API trả phí cho hồ sơ y tế.</p>
         <p><a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noreferrer">Tạo API key trong Google AI Studio</a></p>
-        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void updateSettings({ geminiApiKey: geminiKeyDraft.trim(), geminiModel: geminiModelDraft.trim() || DEFAULT_GEMINI_MODEL }).then(() => setMessage('Đã lưu cài đặt Gemini trong Sổ Sức Khỏe mã hóa.')); }}>
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void updateSettings({ geminiApiKey: geminiKeyDraft.trim(), geminiModel: geminiModelDraft.trim() || DEFAULT_GEMINI_MODEL }).then((saved) => { if (saved) setMessage('Đã lưu cài đặt Gemini trong Sổ Sức Khỏe mã hóa.'); }); }}>
           <label>Gemini API key<input type="password" autoComplete="new-password" value={geminiKeyDraft} onChange={(event) => setGeminiKeyDraft(event.target.value)} placeholder="Dán API key của bạn" /></label>
           <label>Tên model<input value={geminiModelDraft} onChange={(event) => setGeminiModelDraft(event.target.value)} placeholder={DEFAULT_GEMINI_MODEL} /></label>
-          <div className="button-row"><button type="submit">Lưu cài đặt AI</button><button type="button" disabled={!data.settings.geminiApiKey && !geminiKeyDraft} onClick={() => { setGeminiKeyDraft(''); void updateSettings({ geminiApiKey: '' }).then(() => setMessage('Đã xóa API key khỏi Sổ Sức Khỏe mã hóa.')); }}>Xóa API key đã lưu</button></div>
+          <div className="button-row"><button type="submit">Lưu cài đặt AI</button><button type="button" disabled={!data.settings.geminiApiKey && !geminiKeyDraft} onClick={() => { setGeminiKeyDraft(''); void updateSettings({ geminiApiKey: '' }).then((saved) => { if (saved) setMessage('Đã xóa API key khỏi Sổ Sức Khỏe mã hóa.'); }); }}>Xóa API key đã lưu</button></div>
         </form>
         <small>Key được lưu trong dữ liệu mã hóa của Sổ này. Không ghi key vào nhật ký ứng dụng.</small>
       </SettingsGroup>
@@ -1140,6 +1243,17 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
             <label>Nhập lại mật khẩu mới<input name="confirmPassword" type="password" autoComplete="new-password" required minLength={8} /></label>
             <button>Đổi mật khẩu</button>
           </form>
+        )}
+        {!isSample && envelope && dataKey && (
+          <div className="form-stack">
+            <button type="button" onClick={() => void submitRecoveryCode()}>Tạo và thu hồi mã khôi phục</button>
+            {newRecoveryCode && <>
+              <p className="warning">Mã mới chỉ hiện một lần. Mã khôi phục cũ đã bị thu hồi trên thiết bị. Các backup/Drive cũ vẫn dùng mã cũ cho tới khi được đồng bộ hoặc ghi đè.</p>
+              <output className="recovery-code">{newRecoveryCode}</output>
+              <label className="check-row"><input type="checkbox" checked={recoveryConfirmed} onChange={(event) => setRecoveryConfirmed(event.target.checked)} /> Tôi đã cất mã khôi phục mới ở nơi an toàn</label>
+              <button type="button" disabled={!recoveryConfirmed} onClick={() => { setNewRecoveryCode(''); setRecoveryConfirmed(false); }}>Đã cất mã, ẩn mã</button>
+            </>}
+          </div>
         )}
       </SettingsGroup>
       <SettingsGroup title="Đồng bộ lịch">
@@ -1166,10 +1280,10 @@ function SettingsView({ data, isSample, envelope, dataKey, onChange, onEnvelopeC
       {!isSample && <SettingsGroup title="Tạo Sổ mới">
         <p>Chỉ dùng khi muốn bỏ Sổ kiểm tra trên thiết bị này để tạo Sổ thật. Dữ liệu trên Google Drive không bị xóa; hãy sao lưu file .json trước nếu còn cần bản hiện tại.</p>
         <label>Nhập TAO SO MOI để xác nhận<input value={resetText} onChange={(event) => setResetText(event.target.value)} autoComplete="off" /></label>
-        <button className="danger" disabled={resetText.trim().toUpperCase() !== 'TAO SO MOI'} onClick={() => void onReset()}>Xóa Sổ trên thiết bị và tạo Sổ mới</button>
+        <button className="danger" disabled={resetText.trim().toUpperCase() !== 'TAO SO MOI'} onClick={() => { if (window.confirm('Xóa vĩnh viễn Sổ mã hóa, chứng từ và thông tin đồng bộ trên thiết bị này để tạo Sổ mới? Dữ liệu trên Google Drive không bị xóa. Hãy chắc chắn đã có bản sao lưu cần thiết.')) void onReset(); }}>Xóa Sổ trên thiết bị và tạo Sổ mới</button>
       </SettingsGroup>}
       <SettingsGroup title="Thông tin">
-        <p><strong>Sổ Sức Khỏe Tự Quản 0.2.4</strong></p>
+        <p><strong>Sổ Sức Khỏe Tự Quản 0.3.0</strong></p>
         <p>Dự án cộng đồng mã nguồn mở AGPL-3.0, độc lập và không liên kết với Bộ Y tế hay VNeID.</p>
         <p>OneDrive chưa kết nối.</p>
       </SettingsGroup>
@@ -1183,6 +1297,6 @@ function SettingsGroup({ title, children }: { title: string; children: React.Rea
 
 function ToggleRow({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
   return (
-    <div className="switch-row"><strong>{label}</strong><label className="switch"><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><span /></label></div>
+    <div className="switch-row"><strong>{label}</strong><label className="switch" aria-label={label}><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} /><span aria-hidden="true" /></label></div>
   );
 }

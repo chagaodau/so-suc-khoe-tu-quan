@@ -69,6 +69,13 @@ BÁC SĨ ĐIỀU TRỊ`);
     expect(parsed.date).toBe('2026-04-12');
   });
 
+  it('does not auto-assign when more than one member matches', () => {
+    const duplicate = [...members, { ...members[0], id: 'm2' }];
+    const parsed = parseMedicalText('Ho ten: Nguyen Thi An', duplicate);
+    expect(parsed.memberId).toBeUndefined();
+    expect(parsed.memberCandidates).toEqual(['m1', 'm2']);
+  });
+
   it('matches normalized names and avoids assigning on no match', () => {
     expect(parseMedicalText('Ho ten: Nguyen Thi An', members).memberId).toBe('m1');
     expect(parseMedicalText('Ngay sinh: 12/04/1988', members).memberId).toBe('m1');

@@ -73,7 +73,13 @@ export function parseGeminiResponse(response: unknown): GeminiFields {
 function normalize(value: string) { return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
 export function suggestGeminiMember(fields: Pick<GeminiFields, 'patientName' | 'dateOfBirth'>, members: Member[]): string {
   const name = normalize(fields.patientName);
-  return members.find((member) => (name && normalize(member.name) === name) || (fields.dateOfBirth && member.dateOfBirth === fields.dateOfBirth))?.id ?? '';
+  const candidates = members.filter((member) => (name && normalize(member.name) === name) || (fields.dateOfBirth && member.dateOfBirth === fields.dateOfBirth));
+  return candidates.length === 1 ? candidates[0].id : '';
+}
+
+export function suggestGeminiMemberCandidates(fields: Pick<GeminiFields, 'patientName' | 'dateOfBirth'>, members: Member[]): string[] {
+  const name = normalize(fields.patientName);
+  return members.filter((member) => (name && normalize(member.name) === name) || (fields.dateOfBirth && member.dateOfBirth === fields.dateOfBirth)).map((member) => member.id);
 }
 
 export function mapGeminiFields(fields: GeminiFields) {

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   bytesToBase64,
   changeVaultPassword,
+  changeVaultRecoveryCode,
   decryptAttachment,
   encryptAttachment,
   createVault,
@@ -46,6 +47,16 @@ describe('vault encryption', () => {
     await expect(unlockVault(passwordChanged, 'mat-khau-dung-123', 'password')).rejects.toThrow();
     await expect(unlockVault(passwordChanged, 'mat-khau-moi-456', 'password')).resolves.toBeTruthy();
     await expect(unlockVault(passwordChanged, recovery, 'recovery')).resolves.toBeTruthy();
+  });
+
+  it('revokes the old recovery code without changing the password', async () => {
+    const oldCode = generateRecoveryCode();
+    const { envelope, dataKey } = await createVault(createInitialData('Cha', 'Nguyễn An'), 'mat-khau-dung-123', oldCode);
+    const newCode = generateRecoveryCode();
+    const updated = await changeVaultRecoveryCode(envelope, dataKey, newCode);
+    await expect(unlockVault(updated, oldCode, 'recovery')).rejects.toThrow();
+    await expect(unlockVault(updated, newCode, 'recovery')).resolves.toBeTruthy();
+    await expect(unlockVault(updated, 'mat-khau-dung-123', 'password')).resolves.toBeTruthy();
   });
 
   it('round-trips an encrypted backup file', async () => {

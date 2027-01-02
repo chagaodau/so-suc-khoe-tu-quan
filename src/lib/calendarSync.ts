@@ -78,6 +78,12 @@ function loadGIS(): Promise<void> {
   });
 }
 
+export function clearCalendarToken(): void {
+  const old = token?.value;
+  token = null; tokenClient = null; tokenResolve = null; tokenReject = null;
+  if (old) window.google?.accounts?.oauth2?.revoke(old, () => undefined);
+}
+
 export async function connectGoogleCalendar(loginHint?: string): Promise<void> {
   if (token && token.expires > Date.now() + 30_000) return;
   await loadGIS();

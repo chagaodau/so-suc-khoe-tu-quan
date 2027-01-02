@@ -2,6 +2,7 @@ import type { Member } from '../types';
 
 export interface OcrFields {
   memberId?: string;
+  memberCandidates?: string[];
   type?: string;
   date?: string;
   facility?: string;
@@ -110,7 +111,7 @@ function findFacility(text: string): string | undefined {
 
 export function parseMedicalText(text: string, members: Member[] = []): OcrFields {
   const normalized = normalizeMedicalText(text);
-  let memberId: string | undefined;
+  const memberCandidates: string[] = [];
   for (const member of members) {
     const name = normalizeMedicalText(member.name);
     const nameMatch = name.length >= 4 && normalized.includes(name);
@@ -120,8 +121,9 @@ export function parseMedicalText(text: string, members: Member[] = []): OcrField
       const forms = [`${day}/${month}/${year}`, `${day}-${month}-${year}`, `${day} tháng ${Number(month)} năm ${year}`].map(normalizeMedicalText);
       dobMatch = forms.some((form) => normalized.includes(form));
     }
-    if (nameMatch || dobMatch) { memberId = member.id; break; }
+    if (nameMatch || dobMatch) memberCandidates.push(member.id);
   }
+  const memberId = memberCandidates.length === 1 ? memberCandidates[0] : undefined;
   const dobSpans = [...text.matchAll(/(?:ngay sinh|sinh ngay|date of birth|dob)\s*[:：-]?\s*(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{4})/gi)].map((m) => m[1]);
   const visit = dateForVisit(text);
   const followUpDate = labeledDate(text, ['tai kham', 'hen kham', 'hen tai kham', 'ngay tai kham']);
@@ -149,7 +151,7 @@ export function parseMedicalText(text: string, members: Member[] = []): OcrField
   const finalMedication = medicationLines.length >= 2 ? medication : (inlineMedication ?? medication);
   if (!type && (medicationLines.length >= 2 || inlineMedication)) type = 'Toa thuốc';
   const populated = [memberId, type, visit, facility, finalDiagnosis, finalMedication, followUpDate].filter(Boolean).length;
-  return { memberId, type, date: visit, facility, diagnosis: finalDiagnosis, medication: finalMedication, followUpDate, confidence: populated >= 4 ? 'high' : populated >= 2 ? 'medium' : 'low' };
+  return { memberId, memberCandidates, type, date: visit, facility, diagnosis: finalDiagnosis, medication: finalMedication, followUpDate, confidence: populated >= 4 ? 'high' : populated >= 2 ? 'medium' : 'low' };
 }
 
 export async function readDocument(file: File, progress: (message: string) => void): Promise<string> {
@@ -166,8 +168,9 @@ export async function readDocument(file: File, progress: (message: string) => vo
       const content = await page.getTextContent();
       text += content.items.map((item) => 'str' in item ? item.str : '').join(' ') + '\n';
     }
-    if (text.replace(/\s/g, '').length >= 80) return text;
-    progress('PDF ít văn bản; đang chuyển tối đa 3 trang thành ảnh…');
+    const pageLimitNotice = pdf.numPages > 3 ? ` PDF có ${pdf.numPages} trang; chỉ đọc 3 trang đầu. Hãy kiểm tra và nhập tay phần còn lại.` : '';
+    if (text.replace(/\s/g, '').length >= 80) { progress(`Đã đọc ${Math.min(pdf.numPages, 3)}/${pdf.numPages} trang PDF.${pageLimitNotice}`); return text; }
+    progress(`PDF ít văn bản; đang chuyển tối đa 3 trang thành ảnh…${pageLimitNotice}`);
     const canvases: HTMLCanvasElement[] = [];
     for (let pageNum = 1; pageNum <= Math.min(pdf.numPages, 3); pageNum++) {
       const page = await pdf.getPage(pageNum), base = page.getViewport({ scale: 2 });

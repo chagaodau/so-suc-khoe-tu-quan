@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addMonths, appointmentsIcs, daysUntil, growthEligible, normalizeAppData, shouldRemindBackup, upcomingAppointments } from '../src/lib/dates';
+import { addMonths, appointmentsIcs, daysUntil, formatDate, growthEligible, normalizeAppData, shouldRemindBackup, upcomingAppointments } from '../src/lib/dates';
 import { emptyGrowth } from '../src/lib/sample';
 import type { Member } from '../src/types';
 
@@ -35,6 +35,11 @@ describe('date and growth rules', () => {
     expect(shouldRemindBackup({ ...legacy.settings, lastBackupAt: '2027-01-01T00:00:00.000Z', lastBackupReminderAt: '2027-01-12T00:00:00.000Z' }, now)).toBe(false);
     expect(shouldRemindBackup({ ...legacy.settings, backupReminders: false }, now)).toBe(false);
   });
+  it('rejects impossible ISO dates instead of rolling into another month', () => {
+    expect(daysUntil('2026-02-31', new Date(2026, 1, 1))).toBeNull();
+    expect(formatDate('2026-02-31')).toBe('Chưa có ngày');
+  });
+
   it('adds months without timezone drift and clamps month ends', () => {
     expect(addMonths('2026-10-15', 3)).toBe('2027-01-15');
     expect(addMonths('2026-01-31', 1)).toBe('2026-02-28');

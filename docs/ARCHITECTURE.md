@@ -19,7 +19,8 @@ Mật khẩu, mã khôi phục và khóa dữ liệu dạng rõ không được 
 
 - `src/lib/crypto.ts`: mã hóa, mở khóa, đổi mật khẩu, sao lưu/khôi phục.
 - `src/lib/storage.ts`: lưu trữ cục bộ. Module cloud sau này chỉ nhận gói đã mã hóa.
-- `src/lib/dates.ts`: lịch tái khám/cân đo và logic độ tuổi nội bộ.
+- `src/lib/dates.ts`: lịch tái khám/cân đo và logic độ tuổi nội bộ; ngày ISO được kiểm tra round-trip để loại ngày không tồn tại.
+- `src/lib/validation.ts`: invariants AppData tập trung, chạy sau giải mã và trước mỗi persist.
 - `src/App.tsx`: giao diện H và trạng thái phiên.
 - `src/modules/`: điểm mở rộng cho Google Drive, OneDrive, OCR và AI.
 
@@ -46,4 +47,7 @@ Mật khẩu, mã khôi phục và khóa dữ liệu dạng rõ không được 
 
 - Web Crypto cần HTTPS hoặc localhost.
 - IndexedDB gắn với trình duyệt/thiết bị; cần sao lưu mã hóa để chuyển máy.
-- Chưa có đồng bộ, OCR, AI thật, thông báo đẩy hoặc bản đóng gói gốc.
+- Google Drive dùng pointer revision + parentRevision để phát hiện xung đột, gửi `If-Match` khi Google trả ETag và đọc lại pointer sau PATCH/POST. Tuy nhiên Google Drive không cung cấp conditional write được tài liệu hóa cho mọi đường `alt=media`; khi thiếu ETag, ứng dụng dùng kiểm tra trước/sau nhưng vẫn còn cửa sổ race giữa lần đọc và PATCH. Snapshot nhánh đã tạo được giữ lại và báo conflict, không tự ghi đè im lặng.
+- Restore backup giải mã/kiểm tra toàn bộ attachment trước khi ghi, rồi thay cả vault và attachment set trong một transaction IndexedDB; blob cũ không được giữ lại để tài liệu mới tham chiếu nhầm.
+- IndexedDB gắn với trình duyệt/thiết bị; cần sao lưu mã hóa để chuyển máy.
+- Chưa có OCR, AI thật, thông báo đẩy hoặc bản đóng gói gốc.

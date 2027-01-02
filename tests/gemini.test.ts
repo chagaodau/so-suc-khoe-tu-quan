@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildGeminiRequest, mapGeminiFields, parseGeminiResponse, suggestGeminiMember } from '../src/lib/gemini';
+import { buildGeminiRequest, mapGeminiFields, parseGeminiResponse, suggestGeminiMember, suggestGeminiMemberCandidates } from '../src/lib/gemini';
 import type { Member } from '../src/types';
 
 describe('Gemini document extraction helpers', () => {
@@ -17,6 +17,8 @@ describe('Gemini document extraction helpers', () => {
     expect(suggestGeminiMember({ patientName: 'nguyen an', dateOfBirth: '' }, members)).toBe('m1');
     expect(suggestGeminiMember({ patientName: '', dateOfBirth: '1990-01-02' }, members)).toBe('m1');
     expect(suggestGeminiMember({ patientName: 'An', dateOfBirth: '' }, members)).toBe('');
+    expect(suggestGeminiMemberCandidates({ patientName: 'nguyen an', dateOfBirth: '' }, [...members, { ...members[0], id: 'm2' }])).toEqual(['m1', 'm2']);
+    expect(suggestGeminiMember({ patientName: 'nguyen an', dateOfBirth: '' }, [...members, { ...members[0], id: 'm2' }])).toBe('');
   });
 
   it('maps extracted document fields to the form without using birth date as visit date', () => {
